@@ -1449,7 +1449,6 @@ version = "0.2.11"
 source = "git+https://github.com/MaterializeInc/rust-postgres?rev=78c1222577bb091d69bc22b1bc7ad01c14675abe#78c1222577bb091d69bc22b1bc7ad01c14675abe"
 dependencies = [
  "bytes",
- "chrono",
  "fallible-iterator",
  "postgres-derive",
  "postgres-protocol",
@@ -1945,7 +1944,6 @@ version = "0.29.1"
 dependencies = [
  "async-trait",
  "bytes",
- "chrono",
  "futures",
  "log",
  "mysql_async",

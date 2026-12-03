@@ -3,7 +3,6 @@ use std::process::Command;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::NaiveTime;
 use futures::{pin_mut, StreamExt};
 use pg_interval::Interval;
 use postgres_types::{FromSql, Kind, PgLsn, ToSql, Type};
@@ -231,9 +230,10 @@ fn render_timetz(raw: &[u8]) -> Option<String> {
     let (micros, zone) = raw.split_at_checked(8)?;
     let micros = i64::from_be_bytes(micros.try_into().ok()?);
     let zone = i32::from_be_bytes(zone.try_into().ok()?);
-    let secs = (micros / 1_000_000) as u32;
-    let nanos = ((micros % 1_000_000) * 1_000) as u32;
-    let time = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)?;
+    if !(0..=MICROS_PER_DAY).contains(&micros) {
+        return None;
+    }
+    let time = format_time(micros);
     let off = -zone; // UTC offset (east-positive)
     let sign = if off < 0 { '-' } else { '+' };
     let off = off.abs();
