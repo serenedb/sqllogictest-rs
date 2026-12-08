@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+* parser/runner: Add the records of DuckDB's sqllogictest: `loop`, `foreach`, `concurrentloop`, `concurrentforeach` with `endloop`, conditions on variables (`onlyif i>=2`), `mode skip`/`mode unskip`, `statement maybe`, `<REGEX>:`/`<!REGEX>:` values and errors, `<FILE>:` results, query labels and `reset label`.
+* runner: A failure message shows the SQL with its variables substituted.
+* bin: `--override` rewrites a record a loop runs only when all its runs fail alike.
+
 ## [0.29.1] - 2026-02-13
 
 * parser/runner: Add `let` record for binding query results to variables.

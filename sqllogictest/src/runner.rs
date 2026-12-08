@@ -3,9 +3,10 @@
 use futures::executor::block_on;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Debug, Display};
+use std::ops::Range;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Output};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use std::vec;
 
@@ -445,6 +446,28 @@ pub enum TestErrorKind {
     RetrySubstitutionFailure { variable: String, err: AnyError },
     #[error("let failed: {err}\n[SQL] {sql}")]
     LetFail { sql: String, err: LetError },
+    #[error(
+        "query result differs from the rows stored under label {label}:\n[SQL] {sql}\n[Diff] (-stored|+actual)\n{}",
+        TextDiff::from_lines(.expected, .actual).iter_all_changes().format_with("\n", |diff, f| format_diff(&diff, f, false))
+    )]
+    LabelMismatch {
+        sql: String,
+        label: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("reset label {label}: no query stored rows under it")]
+    UnknownLabel { label: String },
+    #[error("{reason}")]
+    ConditionFail { reason: String },
+    #[error("{reason}")]
+    LoopFail { reason: String },
+    #[error("cannot read the expected results {path}: {reason}\n[SQL] {sql}")]
+    ResultFileFail {
+        sql: String,
+        path: String,
+        reason: String,
+    },
 }
 
 impl From<ParseError> for TestError {
@@ -523,6 +546,20 @@ impl Display for TestErrorKindDisplay<'_> {
                     format_column_diff(expected, actual, true)
                 )
             }
+            TestErrorKind::LabelMismatch {
+                sql,
+                label,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "query result differs from the rows stored under label {label}:\n[SQL] {sql}\n[Diff] ({}|{})\n{}",
+                "-stored".bright_red(),
+                "+actual".bright_green(),
+                TextDiff::from_lines(expected, actual)
+                    .iter_all_changes()
+                    .format_with("\n", |diff, f| format_diff(&diff, f, true))
+            ),
             TestErrorKind::SystemStdoutMismatch {
                 command,
                 expected_stdout,
@@ -644,6 +681,14 @@ pub fn default_validator(
     actual: &[Vec<String>],
     expected: &[String],
 ) -> bool {
+    if expected.iter().any(|line| has_value_regex(line)) {
+        return expected.len() == actual.len()
+            && expected
+                .iter()
+                .zip(actual)
+                .all(|(line, row)| line_matches(normalizer, line, row));
+    }
+
     // Support ignore marker <slt:ignore> to skip volatile parts of output.
     const IGNORE_MARKER: &str = "<slt:ignore>";
     let contains_ignore_marker = expected.iter().any(|line| line.contains(IGNORE_MARKER));
@@ -675,6 +720,50 @@ pub fn default_validator(
         .collect_vec();
 
     normalized_rows == expected_results
+}
+
+fn has_value_regex(line: &str) -> bool {
+    line.split('\t').any(is_regex)
+}
+
+fn line_matches(normalizer: Normalizer, line: &String, row: &[String]) -> bool {
+    if !has_value_regex(line) {
+        if contains_ignore_marker(line) {
+            return match_with_ignore_marker(line, &row.join("\t"));
+        }
+        return normalizer(line) == row.iter().map(normalizer).join("\t");
+    }
+    let values = line.split('\t').collect_vec();
+    values.len() == row.len()
+        && values
+            .iter()
+            .zip(row)
+            .all(|(expected, actual)| match ValueRegex::parse(expected) {
+                Some(regex) => regex.is_ok_and(|regex| regex.accepts(&unescape(actual))),
+                None if contains_ignore_marker(expected) => {
+                    match_with_ignore_marker(expected, actual)
+                }
+                None => normalizer(&expected.to_string()) == normalizer(actual),
+            })
+}
+
+fn unescape(value: &str) -> String {
+    let mut unescaped = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            unescaped.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => unescaped.push('\n'),
+            Some('r') => unescaped.push('\r'),
+            Some('t') => unescaped.push('\t'),
+            Some(c) => unescaped.push(c),
+            None => unescaped.push('\\'),
+        }
+    }
+    unescaped
 }
 
 /// [`Runner`] uses this validator to check that the expected column types match an actual output.
@@ -777,6 +866,10 @@ impl RunnerLocals {
         self.variables.insert(key, value);
     }
 
+    fn unset_var(&mut self, key: &str) {
+        self.variables.remove(key);
+    }
+
     pub fn get_var(&self, key: &str) -> Option<&String> {
         self.variables.get(key)
     }
@@ -830,6 +923,7 @@ pub struct RunVariables {
     /// Local variables/context for the task.
     locals: RunnerLocals,
     substitution_on: bool,
+    query_labels: Arc<Mutex<HashMap<String, Vec<Vec<String>>>>>,
 }
 
 /// Substitute the input SQL or command with [`Substitution`], if enabled by `control
@@ -985,6 +1079,7 @@ pub struct ConnectionTask<D: AsyncDB> {
     /// Set when connection establishment fails, allowing `query error` /
     /// `statement error` records to match the connection error.
     pending_error: Option<AnyError>,
+    raw_rows: Option<Vec<Vec<String>>>,
 }
 
 /// Sqllogictest runner.
@@ -1002,6 +1097,251 @@ async fn acquire_permit(
         .acquire_owned()
         .await
         .expect("semaphore closed")
+}
+
+struct RunningLoop {
+    begin: usize,
+    variables: Vec<String>,
+    iterations: vec::IntoIter<Vec<String>>,
+    saved: Vec<Option<String>>,
+}
+
+struct LoopWalker {
+    ends: HashMap<usize, usize>,
+    running: Vec<RunningLoop>,
+    next: usize,
+    end: usize,
+}
+
+impl LoopWalker {
+    fn new<T: ColumnType>(records: &[Record<T>], range: Range<usize>) -> Result<Self, TestError> {
+        let mut ends = HashMap::new();
+        let mut open = vec![];
+        for index in range.clone() {
+            match &records[index] {
+                Record::Loop { .. } => open.push(index),
+                Record::EndLoop { loc } => {
+                    let begin = open.pop().ok_or_else(|| {
+                        TestErrorKind::ParseError(ParseErrorKind::UnmatchedEndLoop).at(loc.clone())
+                    })?;
+                    ends.insert(begin, index);
+                }
+                _ => {}
+            }
+        }
+        if let Some(Record::Loop { loc, .. }) = open.last().map(|&begin| &records[begin]) {
+            return Err(TestErrorKind::ParseError(ParseErrorKind::UnclosedLoop).at(loc.clone()));
+        }
+        Ok(Self {
+            ends,
+            running: vec![],
+            next: range.start,
+            end: range.end,
+        })
+    }
+
+    fn next<T: ColumnType>(
+        &mut self,
+        records: &[Record<T>],
+        vars: &mut RunVariables,
+    ) -> Result<Option<usize>, TestError> {
+        while self.next < self.end {
+            let index = self.next;
+            match &records[index] {
+                Record::Loop {
+                    concurrent: true, ..
+                } => {
+                    self.next = self.ends[&index] + 1;
+                    return Ok(Some(index));
+                }
+                Record::Loop {
+                    loc,
+                    variables,
+                    values,
+                    ..
+                } => {
+                    let mut iterations = loop_iterations(loc, variables, values, vars)?.into_iter();
+                    let Some(values) = iterations.next() else {
+                        self.next = self.ends[&index] + 1;
+                        continue;
+                    };
+                    let saved = variables
+                        .iter()
+                        .map(|variable| vars.locals.get_var(variable).cloned())
+                        .collect();
+                    bind(vars, variables, values);
+                    self.running.push(RunningLoop {
+                        begin: index,
+                        variables: variables.clone(),
+                        iterations,
+                        saved,
+                    });
+                    self.next = index + 1;
+                }
+                Record::EndLoop { .. } => {
+                    let running = self.running.last_mut().expect("endloop of a running loop");
+                    if let Some(values) = running.iterations.next() {
+                        bind(vars, &running.variables, values);
+                        self.next = running.begin + 1;
+                        continue;
+                    }
+                    let running = self.running.pop().unwrap();
+                    for (variable, value) in running.variables.into_iter().zip(running.saved) {
+                        match value {
+                            Some(value) => vars.locals.set_var(variable, value),
+                            None => vars.locals.unset_var(&variable),
+                        }
+                    }
+                    self.next = index + 1;
+                }
+                _ => {
+                    self.next = index + 1;
+                    return Ok(Some(index));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn end_of(&self, index: usize) -> usize {
+        self.ends[&index]
+    }
+
+    fn position(&self) -> usize {
+        self.next
+    }
+}
+
+fn loop_iterations(
+    loc: &Location,
+    variables: &[String],
+    values: &LoopValues,
+    vars: &RunVariables,
+) -> Result<Vec<Vec<String>>, TestError> {
+    let fail = |reason: String| TestErrorKind::LoopFail { reason }.at(loc.clone());
+    match values {
+        LoopValues::Range { start, end } => match variables {
+            [_] => Ok((*start..*end).map(|i| vec![i.to_string()]).collect()),
+            _ => Err(fail(format!(
+                "a loop over integers has one variable, not {}",
+                variables.join(",")
+            ))),
+        },
+        LoopValues::List(values) => values
+            .iter()
+            .map(|value| {
+                let value = may_substitute(vars, value.clone(), true)
+                    .map_err(|err| fail(err.to_string()))?;
+                if variables.len() == 1 {
+                    return Ok(vec![value]);
+                }
+                let parts = value.split(',').map(str::to_owned).collect_vec();
+                if parts.len() != variables.len() {
+                    return Err(fail(format!(
+                        "`{value}` has {} values for the variables {}",
+                        parts.len(),
+                        variables.join(",")
+                    )));
+                }
+                Ok(parts)
+            })
+            .collect(),
+    }
+}
+
+fn bind(vars: &mut RunVariables, variables: &[String], values: Vec<String>) {
+    for (variable, value) in variables.iter().zip(values) {
+        vars.locals.set_var(variable.clone(), value);
+    }
+}
+
+fn runs_in_concurrent_loop<T: ColumnType>(record: &Record<T>) -> bool {
+    matches!(
+        record,
+        Record::Statement {
+            exec_async: false,
+            ..
+        } | Record::Query {
+            exec_async: false,
+            ..
+        } | Record::Sleep { .. }
+            | Record::Print { .. }
+            | Record::Condition(_)
+            | Record::ResetLabel { .. }
+            | Record::Skipped { .. }
+            | Record::Loop {
+                concurrent: false,
+                ..
+            }
+            | Record::EndLoop { .. }
+            | Record::Include { .. }
+            | Record::Injected(_)
+            | Record::Subtest { .. }
+            | Record::Comment(_)
+            | Record::Newline
+    )
+}
+
+fn parse_result_file(text: &str) -> Result<Vec<Vec<String>>, String> {
+    let mut lines = vec![];
+    let mut line = vec![];
+    let mut value = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    fn end_value(line: &mut Vec<String>, value: &mut String, quoted: &mut bool) {
+        line.push(match std::mem::take(value) {
+            value if value.is_empty() => "NULL".to_owned(),
+            value => value,
+        });
+        *quoted = false;
+    }
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if value.is_empty() && !quoted => {
+                quoted = true;
+                loop {
+                    match chars.next() {
+                        Some('"') if chars.peek() == Some(&'"') => {
+                            chars.next();
+                            value.push('"');
+                        }
+                        Some('"') => break,
+                        Some(c) => value.push(c),
+                        None => return Err("a quote is not closed".to_owned()),
+                    }
+                }
+            }
+            '|' => end_value(&mut line, &mut value, &mut quoted),
+            '\n' => {
+                if !line.is_empty() || !value.is_empty() || quoted {
+                    end_value(&mut line, &mut value, &mut quoted);
+                    lines.push(std::mem::take(&mut line));
+                }
+            }
+            '\r' if chars.peek() == Some(&'\n') => {}
+            c => value.push(c),
+        }
+    }
+    if !line.is_empty() || !value.is_empty() || quoted {
+        end_value(&mut line, &mut value, &mut quoted);
+        lines.push(line);
+    }
+    let mut lines = lines.into_iter();
+    let columns = lines.next().ok_or("the file has no header")?.len();
+    lines
+        .enumerate()
+        .map(|(number, line)| {
+            if line.len() == columns {
+                Ok(line)
+            } else {
+                Err(format!(
+                    "row {} has {} values, the header {columns}",
+                    number + 1,
+                    line.len()
+                ))
+            }
+        })
+        .collect()
 }
 
 fn escape(mut rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
@@ -1100,6 +1440,23 @@ fn process_query_rows(
 }
 
 impl<D: AsyncDB> ConnectionTask<D> {
+    fn new(
+        conn: Option<D>,
+        vars: RunVariables,
+        check_options: CheckOptions<D>,
+        pending_error: Option<AnyError>,
+    ) -> Self {
+        Self {
+            conn,
+            context: TaskContext {
+                vars,
+                check_options,
+            },
+            pending_error,
+            raw_rows: None,
+        }
+    }
+
     /// Compare processed query rows (or an error) against the expected outcome.
     /// `rows` must already be processed and escaped via [`process_query_rows`].
     fn compare_query_result(
@@ -1147,6 +1504,8 @@ impl<D: AsyncDB> ConnectionTask<D> {
                 QueryExpect::Results {
                     types: expected_types,
                     results: expected_results,
+                    sort_mode,
+                    label,
                     ..
                 },
             ) => {
@@ -1157,6 +1516,17 @@ impl<D: AsyncDB> ConnectionTask<D> {
                         actual: types.iter().map(|c| c.to_char()).join(""),
                     }
                     .at(loc));
+                }
+
+                let sort_mode = sort_mode.or(self.context.check_options.sort_mode);
+                if let Some(label) = &label {
+                    self.check_label(&sql, &loc, label, sort_mode, types.len())?;
+                    if expected_results.is_empty() {
+                        return Ok(());
+                    }
+                }
+                if let Some(path) = result_file(&expected_results) {
+                    return self.check_result_file(sql, loc, path, sort_mode, types.len(), rows);
                 }
 
                 let actual_results = match self.context.check_options.result_mode {
@@ -1194,6 +1564,86 @@ impl<D: AsyncDB> ConnectionTask<D> {
         Ok(())
     }
 
+    fn check_label(
+        &self,
+        sql: &str,
+        loc: &Location,
+        label: &str,
+        sort_mode: Option<SortMode>,
+        num_types: usize,
+    ) -> Result<(), TestError> {
+        let raw_rows = self
+            .raw_rows
+            .clone()
+            .expect("a query with a label keeps its rows");
+        let rows = process_query_rows(raw_rows, sort_mode, false, false, 0, num_types);
+        let mut labels = self.context.vars.query_labels.lock().unwrap();
+        match labels.get(label) {
+            None => {
+                labels.insert(label.to_owned(), rows);
+                Ok(())
+            }
+            Some(stored) if *stored == rows => Ok(()),
+            Some(stored) => Err(TestErrorKind::LabelMismatch {
+                sql: sql.to_owned(),
+                label: label.to_owned(),
+                expected: stored.iter().map(|row| row.join("\t")).join("\n"),
+                actual: rows.iter().map(|row| row.join("\t")).join("\n"),
+            }
+            .at(loc.clone())),
+        }
+    }
+
+    fn check_result_file(
+        &self,
+        sql: String,
+        loc: Location,
+        path: &str,
+        sort_mode: Option<SortMode>,
+        num_types: usize,
+        rows: &[Vec<String>],
+    ) -> Result<(), TestError> {
+        let fail = |reason: String| {
+            TestErrorKind::ResultFileFail {
+                sql: sql.clone(),
+                path: path.to_owned(),
+                reason,
+            }
+            .at(loc.clone())
+        };
+        let path = may_substitute(&self.context.vars, path.to_owned(), true)
+            .map_err(|err| fail(err.to_string()))?;
+        let path = Path::new(loc.file())
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join(path);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|err| fail(format!("{}: {err}", path.display())))?;
+        let file_rows = parse_result_file(&text).map_err(fail)?;
+        let raw_rows = self
+            .raw_rows
+            .clone()
+            .expect("a query with results in a file keeps its rows");
+        let options = &self.context.check_options;
+        let expected = process_query_rows(
+            raw_rows.into_iter().take(1).chain(file_rows).collect(),
+            sort_mode,
+            options.show_column_names,
+            options.flat_values,
+            options.hash_threshold,
+            num_types,
+        );
+        if expected != rows {
+            return Err(TestErrorKind::QueryResultMismatch {
+                sql,
+                expected: expected.iter().map(|row| row.join("\t")).join("\n"),
+                actual: rows.iter().map(|row| row.join("\t")).join("\n"),
+            }
+            .at(loc));
+        }
+        Ok(())
+    }
+
     async fn run_query_inner(
         &mut self,
         sql: &str,
@@ -1225,6 +1675,7 @@ impl<D: AsyncDB> ConnectionTask<D> {
         record: Record<D::ColumnType>,
     ) -> RecordOutput<D::ColumnType> {
         tracing::debug!(?record, "testing");
+        self.raw_rows = None;
         /// Returns whether we should skip this record, according to given `conditions`.
         fn should_skip(
             labels: &HashSet<String>,
@@ -1463,6 +1914,11 @@ impl<D: AsyncDB> ConnectionTask<D> {
                     QueryExpect::Error(_) => None,
                 }
                 .or(self.context.check_options.sort_mode);
+                if let QueryExpect::Results { label, results, .. } = &expected {
+                    if label.is_some() || result_file(results).is_some() {
+                        self.raw_rows = Some(rows.clone());
+                    }
+                }
 
                 let num_types = types.len();
                 RecordOutput::Query {
@@ -1593,7 +2049,11 @@ impl<D: AsyncDB> ConnectionTask<D> {
             | Record::Subtest { .. }
             | Record::Injected(_)
             | Record::Condition(_)
-            | Record::Connection(_) => RecordOutput::Nothing,
+            | Record::Connection(_)
+            | Record::Loop { .. }
+            | Record::EndLoop { .. }
+            | Record::ResetLabel { .. }
+            | Record::Skipped { .. } => RecordOutput::Nothing,
         }
     }
 
@@ -1602,9 +2062,69 @@ impl<D: AsyncDB> ConnectionTask<D> {
         &mut self,
         record: Record<D::ColumnType>,
     ) -> (RecordOutput<D::ColumnType>, Result<(), TestError>) {
-        let output = self.apply_record(record.clone()).await;
-        let verdict = self.check_output(record, &output);
+        if let Record::ResetLabel { loc, label } = &record {
+            let stored = self.context.vars.query_labels.lock().unwrap().remove(label);
+            let verdict = match stored {
+                Some(_) => Ok(()),
+                None => Err(TestErrorKind::UnknownLabel {
+                    label: label.clone(),
+                }
+                .at(loc.clone())),
+            };
+            return (RecordOutput::Nothing, verdict);
+        }
+        match self.skipped_by_variables(&record) {
+            Ok(false) => {}
+            Ok(true) => return (RecordOutput::Nothing, Ok(())),
+            Err(err) => return (RecordOutput::Nothing, Err(err)),
+        }
+        let as_run = self.as_run(&record);
+        let output = self.apply_record(record).await;
+        let verdict = self.check_output(as_run, &output);
         (output, verdict)
+    }
+
+    fn skipped_by_variables(&self, record: &Record<D::ColumnType>) -> Result<bool, TestError> {
+        let (Record::Statement {
+            conditions, loc, ..
+        }
+        | Record::Query {
+            conditions, loc, ..
+        }
+        | Record::System {
+            conditions, loc, ..
+        }
+        | Record::Let {
+            conditions, loc, ..
+        }) = record
+        else {
+            return Ok(false);
+        };
+        let vars = &self.context.vars.locals;
+        for condition in conditions {
+            let skips = condition
+                .skips_by_variables(|name| vars.get_var(name).cloned())
+                .map_err(|reason| TestErrorKind::ConditionFail { reason }.at(loc.clone()))?;
+            if skips {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn as_run(&self, record: &Record<D::ColumnType>) -> Record<D::ColumnType> {
+        let mut record = record.clone();
+        let (text, subst_env_vars) = match &mut record {
+            Record::Statement { sql, .. } | Record::Query { sql, .. } | Record::Let { sql, .. } => {
+                (sql, true)
+            }
+            Record::System { command, .. } => (command, false),
+            _ => return record,
+        };
+        if let Ok(substituted) = may_substitute(&self.context.vars, text.clone(), subst_env_vars) {
+            *text = substituted;
+        }
+        record
     }
 
     /// Checks what `record` gave against its expectation.
@@ -1694,8 +2214,11 @@ impl<D: AsyncDB> ConnectionTask<D> {
                         .at(loc));
                     }
                 }
-                (None, StatementExpect::Ok) => {}
-                (Some(e), StatementExpect::Error(expected_error)) => {
+                (None, StatementExpect::Ok | StatementExpect::Maybe(_)) => {}
+                (
+                    Some(e),
+                    StatementExpect::Error(expected_error) | StatementExpect::Maybe(expected_error),
+                ) => {
                     let sqlstate = e
                         .downcast_ref::<D::Error>()
                         .and_then(|concrete_err| D::error_sql_state(concrete_err));
@@ -1836,6 +2359,40 @@ impl<D: AsyncDB> ConnectionTask<D> {
         }
     }
 
+    async fn run_block(
+        &mut self,
+        records: &[Record<D::ColumnType>],
+        range: Range<usize>,
+    ) -> Vec<RecordOutcome<D::ColumnType>> {
+        let mut outcomes = vec![];
+        let first = range.start;
+        let mut walker = match LoopWalker::new(records, range) {
+            Ok(walker) => walker,
+            Err(err) => {
+                outcomes.push(RecordOutcome::new(first, RecordOutput::Nothing, Err(err)));
+                return outcomes;
+            }
+        };
+        loop {
+            match walker.next(records, &mut self.context.vars) {
+                Ok(Some(index)) => {
+                    let (output, verdict) = self.run_record(records[index].clone()).await;
+                    outcomes.push(RecordOutcome::new(index, output, verdict));
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    outcomes.push(RecordOutcome::new(
+                        walker.position(),
+                        RecordOutput::Nothing,
+                        Err(err),
+                    ));
+                    break;
+                }
+            }
+        }
+        outcomes
+    }
+
     #[cfg(any(test, feature = "testing"))]
     pub fn run_record_test(
         &mut self,
@@ -1890,6 +2447,7 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                 labels: HashSet::new(),
                 locals: RunnerLocals::default(),
                 substitution_on: false,
+                query_labels: Default::default(),
             },
         }
     }
@@ -2004,14 +2562,12 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                 kind: RecordKind::Statement,
             }),
         })?;
-        Ok(ConnectionTask {
-            conn: Some(conn),
-            context: TaskContext {
-                vars: self.vars.clone(),
-                check_options: self.check_options.clone(),
-            },
-            pending_error: None,
-        })
+        Ok(ConnectionTask::new(
+            Some(conn),
+            self.vars.clone(),
+            self.check_options.clone(),
+            None,
+        ))
     }
 
     /// Drain all in-flight named and anonymous async tasks, handing their outcomes to `report`
@@ -2095,7 +2651,10 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
         // exec_async anonymous tasks in-flight (System or connectionless records).
         let mut anon_pending: Vec<AnonymousTask<D::ColumnType>> = Vec::new();
 
-        for (index, record) in records.into_iter().enumerate() {
+        let records = Arc::new(records.into_iter().collect_vec());
+        let mut walker = LoopWalker::new(&records, 0..records.len())?;
+        while let Some(index) = walker.next(&records, &mut self.vars)? {
+            let record = records[index].clone();
             if let Record::Halt { .. } = record {
                 break;
             }
@@ -2103,6 +2662,14 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
             // Wait drains all in-flight tasks before continuing.
             if let Record::Wait { .. } = record {
                 self.drain_all_pending(&mut pending, &mut anon_pending, report)
+                    .await?;
+                continue;
+            }
+
+            if let Record::Loop { .. } = record {
+                self.drain_all_pending(&mut pending, &mut anon_pending, report)
+                    .await?;
+                self.run_concurrent_loop(&records, index, walker.end_of(index), report)
                     .await?;
                 continue;
             }
@@ -2167,14 +2734,12 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                                         kind: RecordKind::Statement,
                                     }),
                                 })?;
-                                let mut task = ConnectionTask {
-                                    conn: Some(conn),
-                                    context: TaskContext {
-                                        vars: self.vars.clone(),
-                                        check_options: self.check_options.clone(),
-                                    },
-                                    pending_error: None,
-                                };
+                                let mut task = ConnectionTask::new(
+                                    Some(conn),
+                                    self.vars.clone(),
+                                    self.check_options.clone(),
+                                    None,
+                                );
                                 let permit = acquire_permit(&semaphore).await;
                                 let handle = tokio::spawn(async move {
                                     let _permit = permit;
@@ -2204,14 +2769,12 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                             {
                                 Ok(task) => task,
                                 Err(conn_err) => match conn_err.kind() {
-                                    TestErrorKind::Fail { err, .. } => ConnectionTask {
-                                        conn: None,
-                                        context: TaskContext {
-                                            vars: self.vars.clone(),
-                                            check_options: self.check_options.clone(),
-                                        },
-                                        pending_error: Some(err),
-                                    },
+                                    TestErrorKind::Fail { err, .. } => ConnectionTask::new(
+                                        None,
+                                        self.vars.clone(),
+                                        self.check_options.clone(),
+                                        Some(err),
+                                    ),
                                     _ => return Err(conn_err),
                                 },
                             };
@@ -2275,14 +2838,12 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                 // ── System ───────────────────────────────────────────────────────────────
                 // System has no connection field; async tasks go into anon_pending.
                 _ => {
-                    let mut task = ConnectionTask {
-                        conn: None,
-                        context: TaskContext {
-                            vars: self.vars.clone(),
-                            check_options: self.check_options.clone(),
-                        },
-                        pending_error: None,
-                    };
+                    let mut task = ConnectionTask::new(
+                        None,
+                        self.vars.clone(),
+                        self.check_options.clone(),
+                        None,
+                    );
                     if is_exec_async {
                         let permit = acquire_permit(&semaphore).await;
                         let handle = tokio::spawn(async move {
@@ -2312,6 +2873,77 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
 
         self.drain_all_pending(&mut pending, &mut anon_pending, report)
             .await
+    }
+
+    async fn run_concurrent_loop<F>(
+        &mut self,
+        records: &Arc<Vec<Record<D::ColumnType>>>,
+        begin: usize,
+        end: usize,
+        report: &mut F,
+    ) -> Result<(), TestError>
+    where
+        D: Send + 'static,
+        F: FnMut(RecordOutcome<D::ColumnType>) -> Result<(), TestError>,
+    {
+        let Record::Loop {
+            loc,
+            variables,
+            values,
+            ..
+        } = &records[begin]
+        else {
+            unreachable!("not a loop");
+        };
+        if let Some(record) = records[begin + 1..end]
+            .iter()
+            .find(|record| !runs_in_concurrent_loop(record))
+        {
+            let record = record.to_string();
+            return Err(TestErrorKind::LoopFail {
+                reason: format!(
+                    "`{}` cannot run in a concurrent loop",
+                    record.lines().next().unwrap_or_default()
+                ),
+            }
+            .at(loc.clone()));
+        }
+        let iterations = loop_iterations(loc, variables, values, &self.vars)?;
+        let mut handles = Vec::with_capacity(iterations.len());
+        let mut failure = None;
+        for values in iterations {
+            let conn = match self.conn.make_new().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    failure = Some(
+                        TestErrorKind::LoopFail {
+                            reason: format!("cannot connect for an iteration: {err}"),
+                        }
+                        .at(loc.clone()),
+                    );
+                    break;
+                }
+            };
+            let mut vars = self.vars.clone();
+            bind(&mut vars, variables, values);
+            let mut task = ConnectionTask::new(Some(conn), vars, self.check_options.clone(), None);
+            let records = Arc::clone(records);
+            handles.push(tokio::spawn(async move {
+                let outcomes = task.run_block(&records, begin + 1..end).await;
+                if let Some(conn) = task.conn.as_mut() {
+                    conn.shutdown().await;
+                }
+                outcomes
+            }));
+        }
+        let mut outcomes = vec![];
+        for handle in handles {
+            outcomes.extend(handle.await.expect("an iteration panicked or was aborted"));
+        }
+        for outcome in outcomes {
+            report_outcome(report, outcome)?;
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     /// Run multiple records.
@@ -2439,6 +3071,13 @@ pub fn update_record_with_output<T: ColumnType>(
     let force_override = matches!(update_mode, UpdateMode::OverrideWithFormat);
     match (record.clone(), record_output) {
         (_, RecordOutput::Nothing) => None,
+        (
+            Record::Query {
+                expected: QueryExpect::Results { results, .. },
+                ..
+            },
+            _,
+        ) if result_file(&results).is_some() => None,
         // statement, query
         (
             Record::Statement {
@@ -2468,6 +3107,7 @@ pub fn update_record_with_output<T: ColumnType>(
                 expected: match expected {
                     StatementExpect::Count(_) => StatementExpect::Count(rows.len() as u64),
                     StatementExpect::Ok | StatementExpect::Error(_) => StatementExpect::Ok,
+                    maybe @ StatementExpect::Maybe(_) => maybe,
                 },
                 retry,
                 exec_async,
@@ -2530,28 +3170,29 @@ pub fn update_record_with_output<T: ColumnType>(
                 expected: match expected {
                     StatementExpect::Count(_) => StatementExpect::Count(*count),
                     StatementExpect::Error(_) | StatementExpect::Ok => StatementExpect::Ok,
+                    maybe @ StatementExpect::Maybe(_) => maybe,
                 },
                 retry,
                 exec_async,
             }),
             // Error match
-            (Some(e), StatementExpect::Error(expected_error))
-                if expected_error.is_match(&e.to_string(), None) =>
-            {
-                None
-            }
+            (
+                Some(e),
+                StatementExpect::Error(expected_error) | StatementExpect::Maybe(expected_error),
+            ) if expected_error.is_match(&e.to_string(), None) => None,
             // Error mismatch, update expected error
             (Some(e), r) => {
                 let reference = match &r {
-                    StatementExpect::Error(e) => Some(e),
+                    StatementExpect::Error(e) | StatementExpect::Maybe(e) => Some(e),
                     StatementExpect::Count(_) | StatementExpect::Ok => None,
                 };
+                let error = ExpectedError::from_actual_error(reference, &e.to_string());
                 Some(Record::Statement {
                     sql,
-                    expected: StatementExpect::Error(ExpectedError::from_actual_error(
-                        reference,
-                        &e.to_string(),
-                    )),
+                    expected: match r {
+                        StatementExpect::Maybe(_) => StatementExpect::Maybe(error),
+                        _ => StatementExpect::Error(error),
+                    },
                     loc,
                     conditions,
                     connection,
@@ -2598,6 +3239,14 @@ pub fn update_record_with_output<T: ColumnType>(
                     exec_async,
                 })
             }
+            (
+                None,
+                QueryExpect::Results {
+                    label: Some(_),
+                    results,
+                    ..
+                },
+            ) if results.is_empty() => None,
             (None, expected) => {
                 let results_match = match &expected {
                     QueryExpect::Error(_) => false, // Expected error but got success
@@ -2608,6 +3257,24 @@ pub fn update_record_with_output<T: ColumnType>(
                 };
 
                 let results = match &expected {
+                    QueryExpect::Results {
+                        results: expected_results,
+                        ..
+                    } if expected_results.iter().any(|l| has_value_regex(l))
+                        && expected_results.len() == rows.len() =>
+                    {
+                        expected_results
+                            .iter()
+                            .zip(rows)
+                            .map(|(line, row)| {
+                                if line_matches(normalizer, line, row) {
+                                    line.clone()
+                                } else {
+                                    row.join(col_separator)
+                                }
+                            })
+                            .collect()
+                    }
                     // If validation succeeds and formatting normalization is not forced, preserve
                     // original.
                     QueryExpect::Results {
@@ -3154,6 +3821,122 @@ Caused by:
             expected: None,
         }
         .run()
+    }
+
+    #[test]
+    fn test_statement_maybe_stays_maybe() {
+        TestCase {
+            input: "statement maybe conflict\ninsert into foo values(2);",
+            record_output: statement_output_error("deadlock"),
+            expected: Some(
+                "statement maybe\ninsert into foo values(2);\n----\nTestError: deadlock\n",
+            ),
+        }
+        .run();
+        TestCase {
+            input: "statement maybe conflict\ninsert into foo values(2);",
+            record_output: statement_output_error("write conflict"),
+            expected: None,
+        }
+        .run();
+        TestCase {
+            input: "statement maybe conflict\ninsert into foo values(2);",
+            record_output: statement_output(1),
+            expected: Some("statement maybe conflict\ninsert into foo values(2);"),
+        }
+        .run();
+        TestCase {
+            input: "statement maybe conflict\nselect 1;",
+            record_output: query_output(&[&["1"]], vec![DefaultColumnType::Integer]),
+            expected: Some("statement maybe conflict\nselect 1;"),
+        }
+        .run();
+    }
+
+    #[test]
+    fn test_query_label_alone_is_left_as_it_is() {
+        TestCase {
+            input: "query I nosort q1\nselect * from foo;\n----\n",
+            record_output: query_output(&[&["1"]], vec![DefaultColumnType::Integer]),
+            expected: None,
+        }
+        .run()
+    }
+
+    #[test]
+    fn test_query_results_in_a_file_are_never_written() {
+        TestCase {
+            input: "query I\nselect * from foo;\n----\n<FILE>:data/foo.csv",
+            record_output: query_output(&[&["1"]], vec![DefaultColumnType::Integer]),
+            expected: None,
+        }
+        .run();
+        TestCase {
+            input: "query I\nselect * from foo;\n----\n<FILE>:data/foo.csv",
+            record_output: query_output_error("no table foo"),
+            expected: None,
+        }
+        .run()
+    }
+
+    #[test]
+    fn test_query_replacement_keeps_matching_regex_lines() {
+        TestCase {
+            input: "query IT\nselect * from foo;\n----\n\
+                    1\t<REGEX>:a.*\n2\t<REGEX>:b.*\n3\t<!REGEX>:c.*",
+            record_output: query_output(
+                &[&["1", "abc"], &["2", "xyz"], &["3", "def"]],
+                vec![DefaultColumnType::Integer, DefaultColumnType::Text],
+            ),
+            expected: Some(
+                "query IT\nselect * from foo;\n----\n1\t<REGEX>:a.*\n2 xyz\n3\t<!REGEX>:c.*",
+            ),
+        }
+        .run()
+    }
+
+    #[test]
+    fn test_default_validator_regex_values() {
+        let actual = |rows: &[&[&str]]| {
+            rows.iter()
+                .map(|row| row.iter().map(|v| v.to_string()).collect_vec())
+                .collect_vec()
+        };
+        let expected = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect_vec();
+        let check = |rows: &[&[&str]], lines: &[&str]| {
+            default_validator(default_normalizer, &actual(rows), &expected(lines))
+        };
+        assert!(check(&[&["a\\nb", "x"]], &["<REGEX>:a\nb\tx"]));
+        assert!(check(&[&["a\\tb"]], &["<REGEX>:a\\tb"]));
+        assert!(check(&[&["a\\\\b"]], &["<REGEX>:a\\\\b"]));
+        assert!(!check(&[&["ab"]], &["<REGEX>:a"]));
+        assert!(check(&[&["ab"]], &["<!REGEX>:a"]));
+        assert!(!check(&[&["ab"]], &["<REGEX>:("]));
+        assert!(check(&[&["v"], &["ab"]], &["v", "<REGEX>:a."]));
+        assert!(!check(&[&["v"], &["ab"]], &["<REGEX>:a."]));
+        assert!(check(
+            &[&["1", "foo bar"]],
+            &["<REGEX>:\\d\tfoo<slt:ignore>"]
+        ));
+        assert!(!check(&[&["1", "x"]], &["<REGEX>:\\d"]));
+        assert_eq!(unescape("a\\nb\\\\n\\"), "a\nb\\n\\");
+    }
+
+    #[test]
+    fn test_parse_result_file() {
+        assert_eq!(
+            parse_result_file("a|b\r\n1|\"x|\"\"y\"\"\"\n\n|\"\"\n\"multi\nline\"|2").unwrap(),
+            vec![
+                vec!["1".to_owned(), "x|\"y\"".to_owned()],
+                vec!["NULL".to_owned(), "NULL".to_owned()],
+                vec!["multi\nline".to_owned(), "2".to_owned()],
+            ]
+        );
+        assert_eq!(parse_result_file("").unwrap_err(), "the file has no header");
+        assert_eq!(
+            parse_result_file("a\n\"open\n").unwrap_err(),
+            "a quote is not closed"
+        );
     }
 
     #[test]

@@ -1885,12 +1885,14 @@ where
         update_mode,
         UpdateMode::Format | UpdateMode::OverrideWithFormat
     );
-    let mut outcomes = HashMap::new();
+    let mut outcomes: HashMap<usize, Vec<_>> = HashMap::new();
+    let mut runs: HashMap<usize, usize> = HashMap::new();
     if *update_mode != UpdateMode::Format {
         runner
             .run_multi_records_reporting(records.clone(), |outcome| {
+                *runs.entry(outcome.index).or_default() += 1;
                 if reformat || outcome.error.is_some() {
-                    outcomes.insert(outcome.index, outcome);
+                    outcomes.entry(outcome.index).or_default().push(outcome);
                 }
                 Ok(())
             })
@@ -1907,39 +1909,63 @@ where
         if let Record::Injected(Injected::BeginInclude(file)) = record {
             files.push(file.clone());
         }
-        let (
-            Some(outcome),
-            Record::Statement { loc, .. } | Record::Query { loc, .. } | Record::System { loc, .. },
-        ) = (outcomes.remove(&index), record)
+        let Some(record_outcomes) = outcomes.remove(&index) else {
+            continue;
+        };
+        let errors = record_outcomes
+            .iter()
+            .filter_map(|outcome| outcome.error.clone())
+            .collect_vec();
+        let (Record::Statement { loc, .. }
+        | Record::Query { loc, .. }
+        | Record::System { loc, .. }) = record
         else {
+            left.extend(errors);
             continue;
         };
         let edit = match update_mode {
             UpdateMode::SkipFailed { label, reason } => {
                 Some(Edit::Prepend(format!("skipif {label} # {reason}")))
             }
-            _ if is_typo::<M::Conn>(record, &outcome.output) => None,
-            _ => update_record_with_output(
-                record,
-                &outcome.output.ignoring(&per_run_values),
-                "\t",
-                default_validator,
-                trim_normalizer,
-                default_column_validator,
-                update_mode,
-            )
-            .filter(|new| reformat || new != record)
-            .map(|new| Edit::Replace(Box::new(new))),
+            _ => {
+                let every_run = record_outcomes.len() == runs[&index];
+                let new_texts = record_outcomes
+                    .into_iter()
+                    .map(|outcome| {
+                        if is_typo::<M::Conn>(record, &outcome.output) {
+                            return None;
+                        }
+                        update_record_with_output(
+                            record,
+                            &outcome.output.ignoring(&per_run_values),
+                            "\t",
+                            default_validator,
+                            trim_normalizer,
+                            default_column_validator,
+                            update_mode,
+                        )
+                        .filter(|new| reformat || new != record)
+                    })
+                    .collect_vec();
+                if every_run && new_texts.iter().all_equal() {
+                    new_texts
+                        .into_iter()
+                        .next()
+                        .flatten()
+                        .map(|new| Edit::Replace(Box::new(new)))
+                } else {
+                    None
+                }
+            }
         };
-        match (edit, outcome.error) {
-            (Some(edit), _) => {
+        match edit {
+            Some(edit) => {
                 edits
                     .entry(loc.file().to_owned())
                     .or_default()
                     .insert(loc.line(), edit);
             }
-            (None, Some(error)) => left.push(error),
-            (None, None) => {}
+            None => left.extend(errors),
         }
     }
 
@@ -2118,6 +2144,70 @@ select 2
 ----
 v
 2
+"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_test_file_rewrites_a_record_of_a_loop_only_when_every_run_agrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("loop.slt");
+        fs_err::write(
+            &file,
+            "\
+control substitution on
+
+loop i 0 2
+query
+select same
+----
+v
+old
+
+query
+select ${i}
+----
+v
+0
+
+endloop
+",
+        )
+        .unwrap();
+        let mut runner = Runner::new(|_, _, _, _, _| async { Ok(FakeDB) });
+        let error = update_test_file(
+            &mut vec![],
+            &mut runner,
+            &file,
+            &UpdateMode::Override,
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("left as they are") && error.contains("[SQL] select 1"),
+            "{error}"
+        );
+        assert_eq!(
+            fs_err::read_to_string(&file).unwrap(),
+            "\
+control substitution on
+
+loop i 0 2
+query
+select same
+----
+v
+same
+
+query
+select ${i}
+----
+v
+0
+
+endloop
 "
         );
     }

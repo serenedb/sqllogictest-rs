@@ -1,0 +1,69 @@
+control substitution on
+
+loop i 0 3
+statement ok
+select ${i}
+
+endloop
+
+foreach a,b 1,x 2,y
+onlyif a>=1&&b<>z
+query T rowsort q1
+select '${b}'
+----
+
+endloop
+
+concurrentforeach t INTEGER VARCHAR
+statement maybe
+insert into t values (1)
+----
+<REGEX>:.*conflict.*
+
+
+loop j -1 1
+skipif j<0
+query I nosort q2
+select ${j}
+----
+0
+
+endloop
+
+endloop
+
+concurrentloop k 0 10
+statement maybe (40001)
+update t set x = x + 1
+
+endloop
+
+reset label q1
+
+mode skip
+not a record
+mode skip
+mode unskip
+mode unskip
+
+statement maybe conflict
+select 1
+
+query T
+select 'a', 'b'
+----
+<REGEX>:\d+	b
+
+query I
+select 1
+----
+<FILE>:data/one.csv
+
+statement error
+select 1
+----
+<!REGEX>:.*syntax.*
+
+
+mode skip until the end
+anything

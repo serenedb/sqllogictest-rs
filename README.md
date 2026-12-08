@@ -248,6 +248,123 @@ SELECT $user_id, $user_name, $user_email
 - The number of columns must match the number of variables.
 - `let` requires `control substitution on` to be enabled for variable usage, but the `let` statement itself will execute regardless.
 
+### Extension: Loops
+
+Loop variables are variables like the ones `let` binds: `control substitution on` makes `${var}` take their values.
+
+```text
+control substitution on
+
+# i takes 0, 1 and 2
+loop i 0 3
+statement ok
+INSERT INTO t VALUES (${i})
+
+endloop
+
+# each value in turn; with several variables, each value splits on `,`
+foreach type,value INTEGER,1 VARCHAR,'a'
+query T
+SELECT ${value}::${type}
+----
+...
+
+endloop
+
+# every iteration at the same time, each on a new connection of its own
+concurrentloop i 0 10
+statement maybe
+UPDATE t SET x = x + ${i}
+----
+<REGEX>:.*conflict.*
+
+
+endloop
+```
+
+- The SQL of a record ends only at an empty line, so an `endloop` right after a statement needs one before it, as in DuckDB.
+- The values of `foreach` are substituted when the loop starts. A loop over integers runs no iteration when the start is not below the end.
+- After `endloop` a loop variable has its value from before the loop again, or is unset.
+- A body may hold any record, loops included. The body of a concurrent loop may hold statements, queries, `sleep`, `print`, conditions, `reset label`, `mode skip` and serial loops; `endloop` waits for all iterations.
+- `--override` rewrites a record a loop runs only when all its runs fail and give the same new text.
+
+### Extension: Conditions on variables
+
+```text
+onlyif i>=2
+skipif type=VARCHAR
+statement ok
+...
+```
+
+The operators are `<>`, `>=`, `<=`, `>`, `<` and `=`: `=` and `<>` compare text, the others integers. `a=1&&b=2` is two conditions, as in DuckDB. A record runs when every `onlyif` holds and no `skipif` holds; it fails when a variable is not set.
+
+### Extension: Skip a region
+
+The lines between `mode skip` and `mode unskip` are neither parsed nor run. Regions nest; one without `mode unskip` lasts to the end of the file.
+
+```text
+mode skip
+statement ok
+SELECT not_supported_yet()
+
+mode unskip
+```
+
+### Extension: A statement that may fail
+
+`statement maybe` passes when the statement succeeds or fails with the expected error, given in any form `statement error` takes, which it needs.
+
+```text
+statement maybe
+INSERT INTO t VALUES (1)
+----
+<REGEX>:.*write-write conflict.*
+
+
+```
+
+### Extension: Regular expressions
+
+A value of the expected results starting with `<REGEX>:` passes when the regular expression matches the whole value, one starting with `<!REGEX>:` when it doesn't; `.` matches newlines, and the value is matched before newlines and tabs are escaped. A line holding such a value has its values separated by tabs. In an expected error under `----`, the expression matches the whole message followed by a newline.
+
+```text
+query TT
+EXPLAIN SELECT * FROM t
+----
+physical_plan	<REGEX>:.*SEQ_SCAN.*
+
+statement error
+SELECT * FROM missing
+----
+<REGEX>:.*does not exist.*
+
+
+```
+
+### Extension: Expected results in a file
+
+```text
+query IT rowsort
+SELECT * FROM t
+----
+<FILE>:data/t.csv
+```
+
+The path is relative to the directory of the test file. Values are separated by `|`, `"` quotes a value, an empty value is NULL, and the first line is a header, which is not compared. The rows of the file go through the sort mode and the hash threshold like the rows of the query. `--override` never rewrites them.
+
+### Extension: Query labels
+
+```text
+query I nosort before
+SELECT count(*) FROM t
+----
+
+reset label before
+```
+
+The first query with a label stores its rows, sorted by its sort mode and without column names; every later query with that label must give the same rows. Expected rows under `----` are still checked when present. `reset label` forgets the rows; a label nothing stored fails.
+
 
 ## Used by
 

@@ -16,9 +16,49 @@ const RESULTS_DELIMITER: &str = "----";
 
 pub(crate) const IGNORE_MARKER: &str = "<slt:ignore>";
 
+pub(crate) const REGEX_PREFIX: &str = "<REGEX>:";
+pub(crate) const NOT_REGEX_PREFIX: &str = "<!REGEX>:";
+pub(crate) const FILE_PREFIX: &str = "<FILE>:";
+
 /// Returns true if the given snapshot contains the ignore marker.
 pub(crate) fn contains_ignore_marker(s: &str) -> bool {
     s.contains(IGNORE_MARKER)
+}
+
+pub(crate) fn result_file(results: &[String]) -> Option<&str> {
+    match results {
+        [line] => line.strip_prefix(FILE_PREFIX),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_regex(text: &str) -> bool {
+    text.starts_with(REGEX_PREFIX) || text.starts_with(NOT_REGEX_PREFIX)
+}
+
+pub(crate) struct ValueRegex {
+    regex: Regex,
+    matches: bool,
+}
+
+impl ValueRegex {
+    pub(crate) fn parse(text: &str) -> Option<Result<Self, regex::Error>> {
+        let (pattern, matches) = if let Some(pattern) = text.strip_prefix(REGEX_PREFIX) {
+            (pattern, true)
+        } else {
+            (text.strip_prefix(NOT_REGEX_PREFIX)?, false)
+        };
+        Some(
+            regex::RegexBuilder::new(&format!(r"\A(?:{pattern})\z"))
+                .dot_matches_new_line(true)
+                .build()
+                .map(|regex| Self { regex, matches }),
+        )
+    }
+
+    pub(crate) fn accepts(&self, value: &str) -> bool {
+        self.regex.is_match(value) == self.matches
+    }
 }
 
 /// The location in source file.
@@ -144,6 +184,13 @@ pub enum StatementExpect {
     Count(u64),
     /// Statement should fail with the given error message.
     Error(ExpectedError),
+    Maybe(ExpectedError),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoopValues {
+    Range { start: i64, end: i64 },
+    List(Vec<String>),
 }
 
 /// Expectation for a query.
@@ -296,6 +343,25 @@ pub enum Record<T: ColumnType> {
         /// The SQL query to execute.
         sql: String,
     },
+    Loop {
+        loc: Location,
+        concurrent: bool,
+        variables: Vec<String>,
+        values: LoopValues,
+    },
+    EndLoop {
+        loc: Location,
+    },
+    ResetLabel {
+        loc: Location,
+        label: String,
+    },
+    Skipped {
+        loc: Location,
+        reason: String,
+        lines: Vec<String>,
+        closed: bool,
+    },
 }
 
 impl<T: ColumnType> Record<T> {
@@ -333,7 +399,8 @@ impl<T: ColumnType> std::fmt::Display for Record<T> {
                 match expected {
                     StatementExpect::Ok => write!(f, "ok")?,
                     StatementExpect::Count(cnt) => write!(f, "count {cnt}")?,
-                    StatementExpect::Error(err) => err.fmt_inline(f)?,
+                    StatementExpect::Error(err) => err.fmt_inline(f, "error")?,
+                    StatementExpect::Maybe(err) => err.fmt_inline(f, "maybe")?,
                 }
                 if let Some(retry) = retry {
                     write!(f, " retry {} backoff {}", retry.attempts, retry.backoff)?;
@@ -342,7 +409,7 @@ impl<T: ColumnType> std::fmt::Display for Record<T> {
                 // statement always end with a blank line
                 writeln!(f, "{sql}")?;
 
-                if let StatementExpect::Error(err) = expected {
+                if let StatementExpect::Error(err) | StatementExpect::Maybe(err) = expected {
                     err.fmt_multiline(f)?;
                 }
                 Ok(())
@@ -380,7 +447,7 @@ impl<T: ColumnType> std::fmt::Display for Record<T> {
                     }
                     QueryExpect::Error(err) => {
                         write!(f, " ")?;
-                        err.fmt_inline(f)?
+                        err.fmt_inline(f, "error")?
                     }
                 }
                 if let Some(retry) = retry {
@@ -525,6 +592,43 @@ impl<T: ColumnType> std::fmt::Display for Record<T> {
                 sql,
             } => {
                 write!(f, "let {}\n{sql}\n", variables.join(", "))
+            }
+            Record::Loop {
+                loc: _,
+                concurrent,
+                variables,
+                values,
+            } => {
+                let concurrent = if *concurrent { "concurrent" } else { "" };
+                let variables = variables.join(",");
+                match values {
+                    LoopValues::Range { start, end } => {
+                        write!(f, "{concurrent}loop {variables} {start} {end}")
+                    }
+                    LoopValues::List(values) => {
+                        write!(f, "{concurrent}foreach {variables} {}", values.join(" "))
+                    }
+                }
+            }
+            Record::EndLoop { loc: _ } => write!(f, "endloop"),
+            Record::ResetLabel { loc: _, label } => write!(f, "reset label {label}"),
+            Record::Skipped {
+                loc: _,
+                reason,
+                lines,
+                closed,
+            } => {
+                write!(f, "mode skip")?;
+                if !reason.is_empty() {
+                    write!(f, " {reason}")?;
+                }
+                for line in lines {
+                    write!(f, "\n{line}")?;
+                }
+                if *closed {
+                    write!(f, "\nmode unskip")?;
+                }
+                Ok(())
             }
         }
     }
@@ -735,8 +839,8 @@ impl ExpectedError {
     }
 
     /// Unparses the expected message after `statement`.
-    fn fmt_inline(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "error")?;
+    fn fmt_inline(&self, f: &mut fmt::Formatter<'_>, keyword: &str) -> fmt::Result {
+        write!(f, "{keyword}")?;
         match self {
             Self::Inline(regex) => write!(f, " {regex}")?,
             Self::SqlState(sqlstate) => write!(f, " ({sqlstate})")?,
@@ -760,7 +864,12 @@ impl ExpectedError {
         match self {
             Self::Empty => true,
             Self::Inline(regex) => regex.is_match(err),
-            Self::Multiline(results) => match_with_ignore_marker(results.trim(), err.trim()),
+            Self::Multiline(results) => match ValueRegex::parse(results) {
+                Some(regex) => {
+                    regex.is_ok_and(|regex| regex.accepts(&format!("{}\n", err.trim_end())))
+                }
+                None => match_with_ignore_marker(results.trim(), err.trim()),
+            },
             Self::SqlState(expected_state) => sqlstate.is_some_and(|state| state == expected_state),
         }
     }
@@ -880,9 +989,109 @@ impl Condition {
     /// Evaluate condition on given `label`, returns whether to skip this record.
     pub(crate) fn should_skip<'a>(&'a self, labels: impl IntoIterator<Item = &'a str>) -> bool {
         match self {
+            Condition::OnlyIf { label, .. } | Condition::SkipIf { label, .. }
+                if VariableCondition::is(label) =>
+            {
+                false
+            }
             Condition::OnlyIf { label, .. } => !labels.into_iter().contains(&label.as_str()),
             Condition::SkipIf { label, .. } => labels.into_iter().contains(&label.as_str()),
         }
+    }
+
+    pub(crate) fn skips_by_variables(
+        &self,
+        value_of: impl Fn(&str) -> Option<String>,
+    ) -> Result<bool, String> {
+        let (label, skip_if) = match self {
+            Condition::OnlyIf { label, .. } => (label, false),
+            Condition::SkipIf { label, .. } => (label, true),
+        };
+        if !VariableCondition::is(label) {
+            return Ok(false);
+        }
+        for condition in VariableCondition::parse(label)? {
+            let value = value_of(&condition.variable).ok_or_else(|| {
+                format!("variable {} of `{label}` is not set", condition.variable)
+            })?;
+            if condition.holds(&value)? == skip_if {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Comparison {
+    NotEqual,
+    GreaterOrEqual,
+    Greater,
+    LessOrEqual,
+    Less,
+    Equal,
+}
+
+const COMPARISONS: [(&str, Comparison); 6] = [
+    ("<>", Comparison::NotEqual),
+    (">=", Comparison::GreaterOrEqual),
+    (">", Comparison::Greater),
+    ("<=", Comparison::LessOrEqual),
+    ("<", Comparison::Less),
+    ("=", Comparison::Equal),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VariableCondition {
+    variable: String,
+    comparison: Comparison,
+    value: String,
+}
+
+impl VariableCondition {
+    fn is(label: &str) -> bool {
+        label.contains(['<', '>', '='])
+    }
+
+    fn parse(label: &str) -> Result<Vec<Self>, String> {
+        label
+            .split("&&")
+            .map(|part| {
+                let (operator, comparison) = COMPARISONS
+                    .iter()
+                    .find(|(operator, _)| part.contains(operator))
+                    .ok_or_else(|| format!("`{part}` of `{label}` compares nothing"))?;
+                let [variable, value] = part.split(operator).collect_vec()[..] else {
+                    return Err(format!(
+                        "`{part}` of `{label}` is not <variable>{operator}<value>"
+                    ));
+                };
+                let variable = variable.trim();
+                if !is_valid_variable_name(variable) {
+                    return Err(format!("`{variable}` of `{label}` is not a variable name"));
+                }
+                Ok(Self {
+                    variable: variable.to_owned(),
+                    comparison: *comparison,
+                    value: value.trim().to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    fn holds(&self, actual: &str) -> Result<bool, String> {
+        let number = |text: &str| {
+            text.parse::<i64>()
+                .map_err(|_| format!("`{text}` compared to {} is not an integer", self.variable))
+        };
+        Ok(match self.comparison {
+            Comparison::Equal => actual == self.value,
+            Comparison::NotEqual => actual != self.value,
+            Comparison::Greater => number(actual)? > number(&self.value)?,
+            Comparison::GreaterOrEqual => number(actual)? >= number(&self.value)?,
+            Comparison::Less => number(actual)? < number(&self.value)?,
+            Comparison::LessOrEqual => number(actual)? <= number(&self.value)?,
+        })
     }
 }
 
@@ -1115,6 +1324,18 @@ pub enum ParseErrorKind {
     FileNotFound,
     #[error("invalid variable name: {0:?}")]
     InvalidVariableName(String),
+    #[error("invalid condition: {0}")]
+    InvalidCondition(String),
+    #[error("a condition must come right before a statement, query, system or let")]
+    MisplacedCondition,
+    #[error("loop without endloop")]
+    UnclosedLoop,
+    #[error("endloop without loop")]
+    UnmatchedEndLoop,
+    #[error("mode unskip without mode skip")]
+    UnmatchedUnskip,
+    #[error("statement maybe needs the error it accepts")]
+    MissingExpectedError,
 }
 
 impl ParseErrorKind {
@@ -1164,6 +1385,7 @@ fn parse_inner<T: ColumnType>(
     let mut conditions = vec![];
     let mut connection = Connection::Default;
     let mut comments = vec![];
+    let mut open_loops = vec![];
 
     while let Some((num, line)) = lines.next() {
         spans.resize(records.len(), first_line..num);
@@ -1225,22 +1447,103 @@ fn parse_inner<T: ColumnType>(
                     loc,
                 });
             }
-            ["skipif", label, rest @ ..] => {
-                let cond = Condition::SkipIf {
-                    label: label.to_string(),
-                    comments: rest.iter().map(|s| s.to_string()).collect(),
+            [kind @ ("skipif" | "onlyif"), label, rest @ ..] => {
+                if VariableCondition::is(label) {
+                    VariableCondition::parse(label)
+                        .map_err(|e| ParseErrorKind::InvalidCondition(e).at(loc.clone()))?;
+                }
+                let label = label.to_string();
+                let comments = rest.iter().map(|s| s.to_string()).collect();
+                let cond = if *kind == "skipif" {
+                    Condition::SkipIf { label, comments }
+                } else {
+                    Condition::OnlyIf { label, comments }
                 };
                 conditions.push(cond.clone());
                 records.push(Record::Condition(cond));
             }
-            ["onlyif", label, rest @ ..] => {
-                let cond = Condition::OnlyIf {
-                    label: label.to_string(),
-                    comments: rest.iter().map(|s| s.to_string()).collect(),
+            [kind @ ("loop" | "concurrentloop" | "foreach" | "concurrentforeach"), variables, values @ ..] =>
+            {
+                if !conditions.is_empty() {
+                    return Err(ParseErrorKind::MisplacedCondition.at(loc));
+                }
+                let concurrent = kind.starts_with("concurrent");
+                let variables = variables.split(',').map(str::to_owned).collect_vec();
+                if let Some(bad) = variables.iter().find(|v| !is_valid_variable_name(v)) {
+                    return Err(ParseErrorKind::InvalidVariableName(bad.clone()).at(loc));
+                }
+                let values = match values {
+                    [start, end] if kind.ends_with("loop") && variables.len() == 1 => {
+                        let number = |text: &str| {
+                            text.parse::<i64>().map_err(|_| {
+                                ParseErrorKind::InvalidNumber(text.to_owned()).at(loc.clone())
+                            })
+                        };
+                        LoopValues::Range {
+                            start: number(start)?,
+                            end: number(end)?,
+                        }
+                    }
+                    [_, ..] if kind.ends_with("foreach") => {
+                        LoopValues::List(values.iter().map(|v| v.to_string()).collect())
+                    }
+                    _ => return Err(ParseErrorKind::InvalidLine(line.into()).at(loc)),
                 };
-                conditions.push(cond.clone());
-                records.push(Record::Condition(cond));
+                open_loops.push(loc.clone());
+                records.push(Record::Loop {
+                    loc,
+                    concurrent,
+                    variables,
+                    values,
+                });
             }
+            ["endloop"] => {
+                if !conditions.is_empty() {
+                    return Err(ParseErrorKind::MisplacedCondition.at(loc));
+                }
+                if open_loops.pop().is_none() {
+                    return Err(ParseErrorKind::UnmatchedEndLoop.at(loc));
+                }
+                records.push(Record::EndLoop { loc });
+            }
+            ["reset", "label", label] => {
+                if !conditions.is_empty() {
+                    return Err(ParseErrorKind::MisplacedCondition.at(loc));
+                }
+                records.push(Record::ResetLabel {
+                    loc,
+                    label: label.to_string(),
+                });
+            }
+            ["mode", "skip", reason @ ..] => {
+                if !conditions.is_empty() {
+                    return Err(ParseErrorKind::MisplacedCondition.at(loc));
+                }
+                let mut depth = 1;
+                let mut skipped = vec![];
+                let mut closed = false;
+                for (_, line) in &mut lines {
+                    match line.split_whitespace().collect_vec()[..] {
+                        ["mode", "skip", ..] => depth += 1,
+                        ["mode", "unskip"] => {
+                            depth -= 1;
+                            if depth == 0 {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    skipped.push(line.to_owned());
+                }
+                records.push(Record::Skipped {
+                    loc,
+                    reason: reason.join(" "),
+                    lines: skipped,
+                    closed,
+                });
+            }
+            ["mode", "unskip"] => return Err(ParseErrorKind::UnmatchedUnskip.at(loc)),
             ["connection", name, rest @ ..] => {
                 let ssl_mode = rest
                     .iter()
@@ -1293,16 +1596,20 @@ fn parse_inner<T: ColumnType>(
                 };
                 let (mut expected, res) = match res {
                     ["ok", retry @ ..] => (StatementExpect::Ok, retry),
-                    ["error", res @ ..] => {
+                    [kind @ ("error" | "maybe"), res @ ..] => {
+                        let expect = |error| match *kind {
+                            "error" => StatementExpect::Error(error),
+                            _ => StatementExpect::Maybe(error),
+                        };
                         if res.len() == 4 && res[0] == "retry" && res[2] == "backoff" {
                             // `statement error retry <num> backoff <duration>`
                             // To keep syntax simple, let's assume the error message must be
                             // multiline.
-                            (StatementExpect::Error(ExpectedError::Empty), res)
+                            (expect(ExpectedError::Empty), res)
                         } else {
                             let error = ExpectedError::parse_inline_tokens(res)
                                 .map_err(|e| e.at(loc.clone()))?;
-                            (StatementExpect::Error(error), &[][..])
+                            (expect(error), &[][..])
                         }
                     }
                     ["count", count_str, retry @ ..] => {
@@ -1319,16 +1626,20 @@ fn parse_inner<T: ColumnType>(
                 let (sql, has_results) = parse_lines(&mut lines, &loc, Some(RESULTS_DELIMITER))?;
 
                 if has_results {
-                    if let StatementExpect::Error(e) = &mut expected {
+                    if let StatementExpect::Error(e) | StatementExpect::Maybe(e) = &mut expected {
                         // If no inline error message is specified, it might be a multiline error.
                         if e.is_empty() {
-                            *e = parse_multiline_error(&mut lines);
+                            *e =
+                                parse_multiline_error(&mut lines).map_err(|e| e.at(loc.clone()))?;
                         } else {
                             return Err(ParseErrorKind::DuplicatedErrorMessage.at(loc.clone()));
                         }
                     } else {
                         return Err(ParseErrorKind::StatementHasResults.at(loc.clone()));
                     }
+                }
+                if expected == StatementExpect::Maybe(ExpectedError::Empty) {
+                    return Err(ParseErrorKind::MissingExpectedError.at(loc));
                 }
 
                 records.push(Record::Statement {
@@ -1426,7 +1737,8 @@ fn parse_inner<T: ColumnType>(
                         // If no inline error message is specified, it might be a multiline error.
                         QueryExpect::Error(e) => {
                             if e.is_empty() {
-                                *e = parse_multiline_error(&mut lines);
+                                *e = parse_multiline_error(&mut lines)
+                                    .map_err(|e| e.at(loc.clone()))?;
                             } else {
                                 return Err(ParseErrorKind::DuplicatedErrorMessage.at(loc.clone()));
                             }
@@ -1563,6 +1875,9 @@ fn parse_inner<T: ColumnType>(
             _ => return Err(ParseErrorKind::InvalidLine(line.into()).at(loc)),
         }
     }
+    if let Some(loc) = open_loops.pop() {
+        return Err(ParseErrorKind::UnclosedLoop.at(loc));
+    }
     spans.resize(records.len(), first_line..script.lines().count());
     Ok(records.into_iter().zip(spans).collect())
 }
@@ -1680,8 +1995,14 @@ fn parse_multiple_result<'a>(
 /// Parse multiline error message under `----`.
 fn parse_multiline_error<'a>(
     lines: &mut Peekable<impl Iterator<Item = (usize, &'a str)>>,
-) -> ExpectedError {
-    ExpectedError::Multiline(parse_multiple_result(lines))
+) -> Result<ExpectedError, ParseErrorKind> {
+    let message = parse_multiple_result(lines);
+    if let Some(Err(e)) = ValueRegex::parse(&message) {
+        return Err(ParseErrorKind::InvalidErrorMessage(format!(
+            "{message}: {e}"
+        )));
+    }
+    Ok(ExpectedError::Multiline(message))
 }
 
 /// Parse retry configuration from tokens
@@ -2078,6 +2399,10 @@ second line
                     Record::Let { loc, .. } => normalize_loc(loc),
                     Record::Print { loc, .. } => normalize_loc(loc),
                     Record::Wait { loc, .. } => normalize_loc(loc),
+                    Record::Loop { loc, .. } => normalize_loc(loc),
+                    Record::EndLoop { loc } => normalize_loc(loc),
+                    Record::ResetLabel { loc, .. } => normalize_loc(loc),
+                    Record::Skipped { loc, .. } => normalize_loc(loc),
                     // even though these variants don't include a
                     // location include them in this match statement
                     // so if new variants are added, this match
@@ -2373,6 +2698,291 @@ SELECT 1
         assert!(!is_valid_variable_name("123"));
         assert!(!is_valid_variable_name("foo-bar"));
         assert!(!is_valid_variable_name("foo bar"));
+    }
+
+    #[test]
+    fn test_duckdb_records_roundtrip() {
+        parse_roundtrip::<DefaultColumnType>("../tests/no_run/duckdb_records.slt")
+    }
+
+    #[test]
+    fn test_parse_loops() {
+        let script = "\
+loop i -1 2
+foreach a,b 1,x 2,y
+concurrentforeach t INTEGER VARCHAR
+concurrentloop j 0 0
+endloop
+endloop
+endloop
+endloop
+";
+        let records = parse::<DefaultColumnType>(script)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Loop {
+                    concurrent,
+                    variables,
+                    values,
+                    ..
+                } => Some(Some((concurrent, variables.join(","), values))),
+                Record::EndLoop { .. } => Some(None),
+                _ => None,
+            })
+            .collect_vec();
+        let list =
+            |values: &[&str]| LoopValues::List(values.iter().map(|v| v.to_string()).collect());
+        assert_eq!(
+            records,
+            vec![
+                Some((
+                    false,
+                    "i".to_owned(),
+                    LoopValues::Range { start: -1, end: 2 }
+                )),
+                Some((false, "a,b".to_owned(), list(&["1,x", "2,y"]))),
+                Some((true, "t".to_owned(), list(&["INTEGER", "VARCHAR"]))),
+                Some((true, "j".to_owned(), LoopValues::Range { start: 0, end: 0 })),
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_mode_skip() {
+        let script = "\
+mode skip
+not a record
+mode skip nested
+mode unskip
+still skipped
+mode unskip
+
+statement ok
+SELECT 1
+
+mode skip to the end
+query
+";
+        let records = parse_with_spans::<DefaultColumnType>(script, "test")
+            .unwrap()
+            .into_iter()
+            .filter(|(record, _)| !matches!(record, Record::Newline))
+            .collect_vec();
+        let [(first, first_span), (_, _), (last, last_span)] = &records[..] else {
+            panic!("unexpected records: {records:?}");
+        };
+        let Record::Skipped {
+            reason,
+            lines,
+            closed,
+            ..
+        } = first
+        else {
+            panic!("not skipped: {first:?}");
+        };
+        assert_eq!(reason, "");
+        assert_eq!(
+            lines,
+            &[
+                "not a record",
+                "mode skip nested",
+                "mode unskip",
+                "still skipped"
+            ]
+        );
+        assert!(closed);
+        assert_eq!(first_span, &(0..6));
+        let Record::Skipped {
+            reason,
+            lines,
+            closed,
+            ..
+        } = last
+        else {
+            panic!("not skipped: {last:?}");
+        };
+        assert_eq!(reason, "to the end");
+        assert_eq!(lines, &["query"]);
+        assert!(!closed);
+        assert_eq!(last_span, &(10..12));
+        assert_eq!(last.to_string(), "mode skip to the end\nquery");
+    }
+
+    #[test]
+    fn test_parse_statement_maybe() {
+        let records = parse::<DefaultColumnType>(
+            "\
+statement maybe
+SELECT 1
+----
+<REGEX>:.*conflict.*
+
+
+statement maybe (40001)
+SELECT 2
+
+statement maybe conflict
+SELECT 3
+",
+        )
+        .unwrap();
+        let expected = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Statement { expected, .. } => Some(expected.clone()),
+                _ => None,
+            })
+            .collect_vec();
+        assert_eq!(
+            expected,
+            vec![
+                StatementExpect::Maybe(ExpectedError::Multiline("<REGEX>:.*conflict.*".to_owned())),
+                StatementExpect::Maybe(ExpectedError::SqlState("40001".to_owned())),
+                StatementExpect::Maybe(ExpectedError::Inline(Regex::new("conflict").unwrap())),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_variable_conditions() {
+        let records = parse::<DefaultColumnType>(
+            "\
+onlyif i>=1&&t<>VARCHAR
+skipif duckdb
+statement ok
+SELECT 1
+",
+        )
+        .unwrap();
+        let Record::Statement { conditions, .. } = &records[2] else {
+            panic!("not a statement: {:?}", records[2]);
+        };
+        let value_of = |name: &str| match name {
+            "i" => Some("2".to_owned()),
+            "t" => Some("INTEGER".to_owned()),
+            _ => None,
+        };
+        assert_eq!(conditions[0].skips_by_variables(value_of), Ok(false));
+        assert!(!conditions[0].should_skip(["duckdb"]));
+        assert_eq!(conditions[1].skips_by_variables(value_of), Ok(false));
+        assert!(conditions[1].should_skip(["duckdb"]));
+        let value_of = |name: &str| (name == "i").then(|| "0".to_owned());
+        assert_eq!(conditions[0].skips_by_variables(value_of), Ok(true));
+        let value_of = |name: &str| (name == "i").then(|| "1".to_owned());
+        assert_eq!(
+            conditions[0].skips_by_variables(value_of),
+            Err("variable t of `i>=1&&t<>VARCHAR` is not set".to_owned())
+        );
+        let value_of = |_: &str| Some("one".to_owned());
+        assert_eq!(
+            conditions[0].skips_by_variables(value_of),
+            Err("`one` compared to i is not an integer".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_variable_conditions_like_duckdb() {
+        let skips = |condition: &str, value: &str| {
+            let record = parse::<DefaultColumnType>(&format!("{condition}\nstatement ok\nx\n"))
+                .unwrap()
+                .remove(1);
+            let Record::Statement { conditions, .. } = record else {
+                panic!("not a statement");
+            };
+            conditions[0]
+                .skips_by_variables(|_| Some(value.to_owned()))
+                .unwrap()
+        };
+        assert!(!skips("onlyif v=a", "a"));
+        assert!(skips("onlyif v=a", "b"));
+        assert!(skips("onlyif v<>a", "a"));
+        assert!(!skips("onlyif v>9", "10"));
+        assert!(skips("onlyif v>10", "10"));
+        assert!(!skips("onlyif v>=10", "10"));
+        assert!(!skips("onlyif v<11", "10"));
+        assert!(skips("onlyif v<=9", "10"));
+        assert!(!skips("onlyif v<=-1", "-1"));
+        assert!(skips("skipif v=a", "a"));
+        assert!(!skips("skipif v=a", "b"));
+        assert!(skips("skipif v=a&&v=b", "a"));
+        assert!(skips("skipif v=a&&v=b", "b"));
+        assert!(!skips("skipif v=a&&v=b", "c"));
+        assert!(skips("onlyif v=a&&v=b", "a"));
+    }
+
+    #[test]
+    fn test_parse_duckdb_record_errors() {
+        let error = |script: &str| parse::<DefaultColumnType>(script).unwrap_err();
+        let at = |script: &str| {
+            let error = error(script);
+            (error.kind(), error.location().line())
+        };
+        assert_eq!(
+            at("statement ok\nSELECT 1\n\nloop i 0 3\n"),
+            (ParseErrorKind::UnclosedLoop, 4)
+        );
+        assert_eq!(
+            at("loop i 0 3\nloop j 0 3\nendloop\n"),
+            (ParseErrorKind::UnclosedLoop, 1)
+        );
+        assert_eq!(at("endloop\n"), (ParseErrorKind::UnmatchedEndLoop, 1));
+        assert_eq!(
+            at("loop i 0\nendloop\n"),
+            (ParseErrorKind::InvalidLine("loop i 0".to_owned()), 1)
+        );
+        assert_eq!(
+            at("loop i 0 3 4\nendloop\n"),
+            (ParseErrorKind::InvalidLine("loop i 0 3 4".to_owned()), 1)
+        );
+        assert_eq!(
+            at("loop i,j 0 3\nendloop\n"),
+            (ParseErrorKind::InvalidLine("loop i,j 0 3".to_owned()), 1)
+        );
+        assert_eq!(
+            at("foreach i\nendloop\n"),
+            (ParseErrorKind::InvalidLine("foreach i".to_owned()), 1)
+        );
+        assert_eq!(
+            at("loop i x 3\nendloop\n"),
+            (ParseErrorKind::InvalidNumber("x".to_owned()), 1)
+        );
+        assert_eq!(
+            at("foreach 1i a\nendloop\n"),
+            (ParseErrorKind::InvalidVariableName("1i".to_owned()), 1)
+        );
+        for line in ["loop i 0 1", "endloop", "reset label q", "mode skip"] {
+            let script = format!("loop i 0 1\nskipif postgres\n{line}\nendloop\nendloop\n");
+            assert_eq!(
+                at(&script),
+                (ParseErrorKind::MisplacedCondition, 3),
+                "{line}"
+            );
+        }
+        assert_eq!(at("mode unskip\n"), (ParseErrorKind::UnmatchedUnskip, 1));
+        assert_eq!(
+            at("mode output_hash\n"),
+            (
+                ParseErrorKind::InvalidLine("mode output_hash".to_owned()),
+                1
+            )
+        );
+        assert_eq!(
+            at("statement maybe\nSELECT 1\n"),
+            (ParseErrorKind::MissingExpectedError, 1)
+        );
+        assert!(matches!(
+            error("onlyif i=>1\nstatement ok\nSELECT 1\n").kind(),
+            ParseErrorKind::InvalidCondition(_)
+        ));
+        assert!(matches!(
+            error("statement error\nSELECT 1\n----\n<REGEX>:(\n\n").kind(),
+            ParseErrorKind::InvalidErrorMessage(_)
+        ));
     }
 
     #[test]

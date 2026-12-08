@@ -9,7 +9,8 @@ async-trait = { workspace = true }
 regex = "1.11.1"
 rusty-fork = "0.3"
 sqllogictest = { path = "../sqllogictest", features = ["testing"] }
-tokio = { workspace = true, features = ["rt", "macros"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 
 [[test]]
 name = "harness"
@@ -47,3 +48,7 @@ path = "./async/async.rs"
 [[test]]
 name = "reporting"
 path = "./reporting/reporting.rs"
+
+[[test]]
+name = "duckdb_records"
+path = "./duckdb_records/duckdb_records.rs"
