@@ -339,7 +339,7 @@ fn render_money(value: i64) -> String {
     let units = (cents / 100).to_string();
     let mut grouped = String::with_capacity(units.len() + units.len() / 3);
     for (i, digit) in units.chars().enumerate() {
-        if i > 0 && (units.len() - i) % 3 == 0 {
+        if i > 0 && (units.len() - i).is_multiple_of(3) {
             grouped.push(',');
         }
         grouped.push(digit);
@@ -429,21 +429,19 @@ fn render_geometric(ty: &Type, raw: &[u8]) -> Option<String> {
     let coordinates = |bytes: &[u8], count: usize| -> Option<Vec<f64>> {
         (bytes.len() == count * 8).then(|| {
             bytes
-                .chunks_exact(8)
-                .map(|chunk| f64::from_be_bytes(chunk.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|chunk| f64::from_be_bytes(*chunk))
                 .collect()
         })
     };
     let points = |values: &[f64]| -> String {
         values
-            .chunks_exact(2)
-            .map(|point| {
-                format!(
-                    "({},{})",
-                    float8out_to_str(&point[0]),
-                    float8out_to_str(&point[1])
-                )
-            })
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[x, y]| format!("({},{})", float8out_to_str(x), float8out_to_str(y)))
             .collect::<Vec<_>>()
             .join(",")
     };
