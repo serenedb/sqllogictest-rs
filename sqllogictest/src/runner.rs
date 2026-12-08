@@ -440,7 +440,11 @@ pub enum TestErrorKind {
         expected: String,
         actual: String,
     },
-    #[error("Multiple record mismatches ({} errors)\n", kinds.len())]
+    #[error(
+        "Multiple record mismatches ({} errors)\n{}\n",
+        kinds.len(),
+        kinds.iter().format("\n\n")
+    )]
     CompositeMismatch { kinds: Vec<TestErrorKind> },
     #[error("retry configuration substitution failed: {variable}\n{err}")]
     RetrySubstitutionFailure { variable: String, err: AnyError },
@@ -4308,5 +4312,24 @@ Caused by:
         let err = ExpectedError::Multiline("db error: ERROR: <slt:ignore>".to_string());
         assert!(err.is_match("db error: ERROR: something unexpected here", None));
         assert!(!err.is_match("completely different message", None));
+    }
+
+    #[test]
+    fn every_mismatch_of_a_file_shows_without_colors_too() {
+        let mismatch = |sql: &str| TestErrorKind::QueryResultMismatch {
+            sql: sql.into(),
+            expected: "1".into(),
+            actual: "2".into(),
+        };
+        let kinds = vec![mismatch("SELECT 1"), mismatch("SELECT 2")];
+        for colorize in [false, true] {
+            let text = TestErrorKind::CompositeMismatch {
+                kinds: kinds.clone(),
+            }
+            .display(colorize)
+            .to_string();
+            assert!(text.starts_with("Multiple record mismatches (2 errors)\n"));
+            assert!(text.contains("[SQL] SELECT 1\n") && text.contains("[SQL] SELECT 2\n"));
+        }
     }
 }
