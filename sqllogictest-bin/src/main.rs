@@ -254,6 +254,48 @@ impl Partitioner for HashPartitioner {
     }
 }
 
+fn test_files(
+    patterns: Vec<String>,
+    skip: Option<&Regex>,
+    partitioner: Option<&HashPartitioner>,
+) -> Result<Vec<PathBuf>> {
+    let mut all_files = Vec::new();
+    for glob_pattern in patterns {
+        let mut files: Vec<PathBuf> = glob::glob(&glob_pattern)
+            .context("failed to read glob pattern")?
+            .try_collect()?;
+
+        // Skip directories
+        files.retain(|path| !path.is_dir());
+        if files.is_empty() {
+            bail!("no test file matches \"{glob_pattern}\"");
+        }
+        if let Some(re) = skip {
+            files.retain(|path| {
+                !re.is_match(&path.to_string_lossy())
+                    .context("invalid regex")
+                    .unwrap()
+            });
+        }
+
+        // Test against partitioner only if there are multiple files matched,
+        // e.g., expanded from an `*`.
+        if files.len() > 1 {
+            if let Some(partitioner) = partitioner {
+                let len = files.len();
+                files.retain(|path| partitioner.matches(path.to_str().unwrap()));
+                let len_after = files.len();
+                eprintln!(
+                    "Running {len_after} out of {len} test cases for glob pattern \"{glob_pattern}\" based on partitioning.",
+                );
+            }
+        }
+
+        all_files.extend(files);
+    }
+    Ok(all_files.into_iter().unique().collect())
+}
+
 #[allow(clippy::needless_return)]
 fn import_partition_config_from_ci() {
     if std::env::var_os(PARTITION_ID_ENV_KEY).is_some()
@@ -376,46 +418,11 @@ pub async fn main() -> Result<()> {
         None
     };
 
-    let glob_patterns = files;
-    let mut all_files = Vec::new();
-
     let re = skip
         .map(|s| Regex::new(&s).map_err(Box::new))
         .transpose()
         .context("invalid regex")?;
-
-    for glob_pattern in glob_patterns {
-        let mut files: Vec<PathBuf> = glob::glob(&glob_pattern)
-            .context("failed to read glob pattern")?
-            .try_collect()?;
-
-        // Skip directories
-        files.retain(|path| !path.is_dir());
-        if let Some(re) = &re {
-            files.retain(|path| {
-                !re.is_match(&path.to_string_lossy())
-                    .context("invalid regex")
-                    .unwrap()
-            });
-        }
-
-        // Test against partitioner only if there are multiple files matched,
-        // e.g., expanded from an `*`.
-        if files.len() > 1 {
-            if let Some(partitioner) = &partitioner {
-                let len = files.len();
-                files.retain(|path| partitioner.matches(path.to_str().unwrap()));
-                let len_after = files.len();
-                eprintln!(
-                    "Running {len_after} out of {len} test cases for glob pattern \"{glob_pattern}\" based on partitioning.",
-                );
-            }
-        }
-
-        all_files.extend(files);
-    }
-
-    all_files = all_files.into_iter().unique().collect();
+    let all_files = test_files(files, re.as_ref(), partitioner.as_ref())?;
 
     let config = DBConfig {
         addrs,
@@ -2532,5 +2539,29 @@ select 2
             updated(text, UpdateMode::OverrideWithFormat).await,
             "query\nselect 1\n----\nv\n1\n\n\nstatement error\nfail no\n----\nno\n\n\nstatement ok\nselect 2\n"
         );
+    }
+
+    #[test]
+    fn a_pattern_that_matches_no_file_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::create_dir(dir.path().join("sub.slt")).unwrap();
+        fs_err::write(dir.path().join("a.slt"), "").unwrap();
+        let pattern = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        assert_eq!(
+            test_files(vec![pattern("*.slt"), pattern("a.slt")], None, None).unwrap(),
+            [dir.path().join("a.slt")]
+        );
+        for missing in ["b.slt", "sub.slt"] {
+            assert_eq!(
+                test_files(vec![pattern("*.slt"), pattern(missing)], None, None)
+                    .unwrap_err()
+                    .to_string(),
+                format!("no test file matches \"{}\"", pattern(missing))
+            );
+        }
+        let skip = Regex::new(r"a\.slt$").unwrap();
+        assert!(test_files(vec![pattern("a.slt")], Some(&skip), None)
+            .unwrap()
+            .is_empty());
     }
 }

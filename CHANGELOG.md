@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * bin: `--override` rewrites a record a loop runs only when all its runs fail alike.
 * engines: The extended engine prints floats as PostgreSQL's float4out and float8out do.
 * engines/bin: Add the duckdb engine (the `duckdb` feature), on DuckDB's shared library, with `--duckdb-extensions`.
+* bin: A file pattern that matches no file fails the run instead of passing with nothing run.
 
 ## [0.29.1] - 2026-02-13
 
