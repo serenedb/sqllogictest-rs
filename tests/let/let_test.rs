@@ -13,6 +13,14 @@ impl std::fmt::Display for FakeDBError {
 
 impl std::error::Error for FakeDBError {}
 
+fn rows(types: Vec<DefaultColumnType>, rows: Vec<Vec<String>>) -> DBOutput<DefaultColumnType> {
+    let header = (1..=types.len()).map(|i| format!("c{i}")).collect();
+    DBOutput::Rows {
+        types,
+        rows: std::iter::once(header).chain(rows).collect(),
+    }
+}
+
 impl sqllogictest::DB for FakeDB {
     type Error = FakeDBError;
     type ColumnType = DefaultColumnType;
@@ -23,44 +31,43 @@ impl sqllogictest::DB for FakeDB {
         let parts: Vec<&str> = sql.split_whitespace().collect();
         match parts.as_slice() {
             // select_id <value> -> returns a single row with one column
-            ["select_id", value] => Ok(DBOutput::Rows {
-                types: vec![DefaultColumnType::Text],
-                rows: vec![vec![value.to_string()]],
-            }),
+            ["select_id", value] => Ok(rows(
+                vec![DefaultColumnType::Text],
+                vec![vec![value.to_string()]],
+            )),
             // select_pair <name> <value> -> returns a single row with two columns
-            ["select_pair", name, value] => Ok(DBOutput::Rows {
-                types: vec![DefaultColumnType::Text, DefaultColumnType::Text],
-                rows: vec![vec![name.to_string(), value.to_string()]],
-            }),
+            ["select_pair", name, value] => Ok(rows(
+                vec![DefaultColumnType::Text, DefaultColumnType::Text],
+                vec![vec![name.to_string(), value.to_string()]],
+            )),
             // select <value> -> returns the value
-            ["select", value] => Ok(DBOutput::Rows {
-                types: vec![DefaultColumnType::Text],
-                rows: vec![vec![value.to_string()]],
-            }),
+            ["select", value] => Ok(rows(
+                vec![DefaultColumnType::Text],
+                vec![vec![value.to_string()]],
+            )),
             // select <v1>, <v2> -> returns two values
             ["select", v1, v2] => {
                 // Remove trailing comma from v1 if present
                 let v1 = v1.trim_end_matches(',');
-                Ok(DBOutput::Rows {
-                    types: vec![DefaultColumnType::Text, DefaultColumnType::Text],
-                    rows: vec![vec![v1.to_string(), v2.to_string()]],
-                })
+                Ok(rows(
+                    vec![DefaultColumnType::Text, DefaultColumnType::Text],
+                    vec![vec![v1.to_string(), v2.to_string()]],
+                ))
             }
             // echo <value> -> returns the value (for testing variable substitution)
-            ["echo", value] => Ok(DBOutput::Rows {
-                types: vec![DefaultColumnType::Text],
-                rows: vec![vec![value.to_string()]],
-            }),
+            ["echo", value] => Ok(rows(
+                vec![DefaultColumnType::Text],
+                vec![vec![value.to_string()]],
+            )),
             // select_rows <n> -> returns n rows (for testing row count validation)
             ["select_rows", n] => {
                 let n: usize = n
                     .parse()
                     .map_err(|_| FakeDBError("invalid number".into()))?;
-                let rows = (0..n).map(|i| vec![i.to_string()]).collect();
-                Ok(DBOutput::Rows {
-                    types: vec![DefaultColumnType::Integer],
-                    rows,
-                })
+                Ok(rows(
+                    vec![DefaultColumnType::Integer],
+                    (0..n).map(|i| vec![i.to_string()]).collect(),
+                ))
             }
             // statement -> returns statement complete
             ["statement"] => Ok(DBOutput::StatementComplete(0)),

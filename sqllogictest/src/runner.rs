@@ -2017,6 +2017,7 @@ impl<D: AsyncDB> ConnectionTask<D> {
                     }
                 };
 
+                let rows = rows.get(1..).unwrap_or_default();
                 // Check row count: must be exactly 1
                 if rows.len() != 1 {
                     return RecordOutput::Let {
