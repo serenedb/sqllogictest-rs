@@ -60,6 +60,7 @@ fn render(ty: &Type, raw: &[u8]) -> Option<String> {
         | Type::JSON
         | Type::XML
         | Type::REFCURSOR
+        | Type::PG_NODE_TREE
         | Type::UNKNOWN => std::str::from_utf8(raw).ok()?.into(),
         Type::JSONB => serde_json::Value::from_sql(ty, raw).ok()?.to_string(),
         // It assumes that 'BYTEA_OUTPUT' variable is set to 'hex' (default value)
