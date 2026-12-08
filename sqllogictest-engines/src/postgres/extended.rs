@@ -50,8 +50,8 @@ fn render(ty: &Type, raw: &[u8]) -> Option<String> {
         Type::INT8 => i64::from_be_bytes(raw.try_into().ok()?).to_string(),
         Type::OID | Type::XID | Type::CID => u32::from_be_bytes(raw.try_into().ok()?).to_string(),
         Type::XID8 => u64::from_be_bytes(raw.try_into().ok()?).to_string(),
-        Type::FLOAT4 => float4_to_str(&f32::from_be_bytes(raw.try_into().ok()?)),
-        Type::FLOAT8 => float8_to_str(&f64::from_be_bytes(raw.try_into().ok()?)),
+        Type::FLOAT4 => float4out_to_str(&f32::from_be_bytes(raw.try_into().ok()?)),
+        Type::FLOAT8 => float8out_to_str(&f64::from_be_bytes(raw.try_into().ok()?)),
         Type::NUMERIC => numeric_to_string(raw)?,
         Type::TEXT
         | Type::VARCHAR
@@ -683,57 +683,26 @@ fn shortest_float_to_str(exponential: String, fixed: String, fixed_below: i32) -
     }
 }
 
-fn shortest_or_integral_to_str(fixed: String, exponential: String, integral: bool) -> String {
-    if integral {
-        return fixed;
-    }
-    let (mantissa, exponent) = split_exponential(&exponential);
-    let scientific = scientific_to_str(mantissa, exponent);
-    if scientific.len() < fixed.len() {
-        scientific
+fn special_float(value: f64) -> Option<String> {
+    if value.is_nan() {
+        Some("NaN".into())
+    } else if value == f64::INFINITY {
+        Some("Infinity".into())
+    } else if value == f64::NEG_INFINITY {
+        Some("-Infinity".into())
     } else {
-        fixed
+        None
     }
 }
 
-fn float4_to_str(value: &f32) -> String {
-    if value.is_nan() {
-        "NaN".to_string()
-    } else if *value == f32::INFINITY {
-        "Infinity".to_string()
-    } else if *value == f32::NEG_INFINITY {
-        "-Infinity".to_string()
-    } else {
-        shortest_or_integral_to_str(
-            value.to_string(),
-            format!("{value:e}"),
-            value.abs() < u64::MAX as f32 && value.fract() == 0.0,
-        )
-    }
-}
-
-fn float8_to_str(value: &f64) -> String {
-    if value.is_nan() {
-        "NaN".to_string()
-    } else if *value == f64::INFINITY {
-        "Infinity".to_string()
-    } else if *value == f64::NEG_INFINITY {
-        "-Infinity".to_string()
-    } else {
-        shortest_or_integral_to_str(
-            value.to_string(),
-            format!("{value:e}"),
-            value.abs() < u64::MAX as f64 && value.fract() == 0.0,
-        )
-    }
+fn float4out_to_str(value: &f32) -> String {
+    special_float((*value).into())
+        .unwrap_or_else(|| shortest_float_to_str(format!("{value:e}"), value.to_string(), 6))
 }
 
 fn float8out_to_str(value: &f64) -> String {
-    if value.is_finite() {
-        shortest_float_to_str(format!("{value:e}"), value.to_string(), 15)
-    } else {
-        float8_to_str(value)
-    }
+    special_float(*value)
+        .unwrap_or_else(|| shortest_float_to_str(format!("{value:e}"), value.to_string(), 15))
 }
 
 impl Postgres<Extended> {
@@ -923,37 +892,21 @@ mod float_tests {
     use super::*;
 
     #[test]
-    fn float4_integral_or_shortest() {
-        assert_eq!(float4_to_str(&999999.0), "999999");
-        assert_eq!(float4_to_str(&1e6), "1000000");
-        assert_eq!(float4_to_str(&-1223768.0), "-1223768");
-        assert_eq!(float4_to_str(&0.0001), "1e-04");
-        assert_eq!(float4_to_str(&0.00001), "1e-05");
-        assert_eq!(float4_to_str(&1.5), "1.5");
-        assert_eq!(float4_to_str(&123456.7), "123456.7");
-        assert_eq!(float4_to_str(&f32::NAN), "NaN");
-        assert_eq!(float4_to_str(&f32::NEG_INFINITY), "-Infinity");
-    }
-
-    #[test]
-    fn float8_integral_or_shortest() {
-        assert_eq!(float8_to_str(&1e15), "1000000000000000");
-        assert_eq!(float8_to_str(&1223768.0), "1223768");
-        assert_eq!(float8_to_str(&0.1), "0.1");
-        assert_eq!(float8_to_str(&1000000000000000.5), "1000000000000000.5");
-        assert_eq!(
-            float8_to_str(&1.0000000005838672e-7),
-            "1.0000000005838672e-07"
-        );
-        assert_eq!(float8_to_str(&1e20), "1e+20");
-        assert_eq!(float8_to_str(&f64::INFINITY), "Infinity");
-    }
-
-    #[test]
-    fn float8out_like_postgres() {
+    fn floats_like_float4out_and_float8out() {
+        assert_eq!(float4out_to_str(&999999.0), "999999");
+        assert_eq!(float4out_to_str(&1e6), "1e+06");
+        assert_eq!(float4out_to_str(&1223768.0), "1.223768e+06");
+        assert_eq!(float4out_to_str(&123456.7), "123456.7");
+        assert_eq!(float4out_to_str(&0.0001), "0.0001");
+        assert_eq!(float4out_to_str(&0.00001), "1e-05");
+        assert_eq!(float4out_to_str(&3.4028235e38), "3.4028235e+38");
+        assert_eq!(float4out_to_str(&f32::NEG_INFINITY), "-Infinity");
         assert_eq!(float8out_to_str(&999999999999999.0), "999999999999999");
         assert_eq!(float8out_to_str(&1e15), "1e+15");
-        assert_eq!(float8out_to_str(&1223768.0), "1223768");
+        assert_eq!(
+            float8out_to_str(&1000000000000000.5),
+            "1.0000000000000005e+15"
+        );
         assert_eq!(float8out_to_str(&0.1), "0.1");
         assert_eq!(float8out_to_str(&1.5e-7), "1.5e-07");
         assert_eq!(float8out_to_str(&-0.0), "-0");
