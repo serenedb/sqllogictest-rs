@@ -155,6 +155,12 @@ impl<P: sealed::Protocol> Postgres<P> {
             .ok_or_else(error::PgDriverError::connection_closed)
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.conn
+            .as_ref()
+            .is_none_or(|c| c.client.is_closed() || c.handle.is_finished())
+    }
+
     /// Gracefully shuts down the Postgres connection.
     pub async fn shutdown(&mut self) {
         if let Some(ActiveConn { client, handle }) = self.conn.take() {

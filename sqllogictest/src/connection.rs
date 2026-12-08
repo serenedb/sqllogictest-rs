@@ -69,16 +69,19 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Connections<D, M> {
         }
     }
 
-    /// Get a connection by name. Make a new connection if it doesn't exist.
+    /// Get a connection by name. Make a new connection if it doesn't exist or the server closed
+    /// it.
     ///
     /// The [`SslMode`] from the [`ConnectionName`] is forwarded to
     /// [`MakeConnection::make`] only when creating a new connection — it is
     /// ignored on cache hits since the connection is already established.
     pub async fn get(&mut self, name: ConnectionName) -> Result<D, D::Error> {
-        use std::collections::hash_map::Entry;
-
-        // Extract ssl_mode, port, user, password, and database before moving
-        // `name` into the entry API.
+        if let Some(mut conn) = self.conns.remove(&name) {
+            if !conn.is_closed() {
+                return Ok(conn);
+            }
+            conn.shutdown().await;
+        }
         let (ssl_mode, port, user, password, database) = match &name {
             ConnectionName::Named {
                 ssl_mode,
@@ -96,17 +99,9 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Connections<D, M> {
             ),
             ConnectionName::Default => (SslMode::Disable, DBPort::Plain, None, None, None),
         };
-
-        let conn = match self.conns.entry(name) {
-            Entry::Occupied(o) => o.remove(),
-            Entry::Vacant(_) => {
-                self.make_conn
-                    .make(ssl_mode, port, user, password, database)
-                    .await?
-            }
-        };
-
-        Ok(conn)
+        self.make_conn
+            .make(ssl_mode, port, user, password, database)
+            .await
     }
 
     pub fn add(&mut self, name: ConnectionName, conn: D) {

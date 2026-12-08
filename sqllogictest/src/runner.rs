@@ -184,7 +184,7 @@ pub trait AsyncDB {
         None
     }
 
-    fn is_connection_error(_err: &Self::Error) -> bool {
+    fn is_closed(&self) -> bool {
         false
     }
 }
@@ -212,7 +212,7 @@ pub trait DB {
         None
     }
 
-    fn is_connection_error(_err: &Self::Error) -> bool {
+    fn is_closed(&self) -> bool {
         false
     }
 }
@@ -242,8 +242,8 @@ where
         D::error_sql_state(err)
     }
 
-    fn is_connection_error(err: &Self::Error) -> bool {
-        D::is_connection_error(err)
+    fn is_closed(&self) -> bool {
+        D::is_closed(self)
     }
 }
 
@@ -1034,23 +1034,6 @@ fn resolve_retry(
     };
 
     Ok((attempts, backoff))
-}
-
-fn is_connection_failure<D: AsyncDB>(err: &TestError) -> bool {
-    match err.kind() {
-        TestErrorKind::Fail { err, .. } | TestErrorKind::ErrorMismatch { err, .. } => err
-            .downcast_ref::<D::Error>()
-            .is_some_and(D::is_connection_error),
-        _ => false,
-    }
-}
-
-/// Whether the record of `outcome` failed because its connection is gone.
-fn lost_connection<D: AsyncDB>(outcome: &RecordOutcome<D::ColumnType>) -> bool {
-    outcome
-        .error
-        .as_ref()
-        .is_some_and(is_connection_failure::<D>)
 }
 
 /// Hands `outcome` to `report`, unless its record did not run.
@@ -2527,12 +2510,16 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
             let (mut task, outcome) = handle
                 .await
                 .expect("Background task panicked or was aborted");
-            let lost = lost_connection::<D>(&outcome);
             report_outcome(report, outcome)?;
-            if !lost {
-                task.context.vars = self.vars.clone();
-                task.context.check_options = self.check_options.clone();
-                return Ok(task);
+            match task.conn.take() {
+                Some(conn) if !conn.is_closed() => {
+                    task.conn = Some(conn);
+                    task.context.vars = self.vars.clone();
+                    task.context.check_options = self.check_options.clone();
+                    return Ok(task);
+                }
+                Some(conn) => self.conn.add(conn_name.clone(), conn),
+                None => {}
             }
         }
         let (attempts, backoff) = resolve_retry_params(retry, &self.vars);
@@ -2593,9 +2580,8 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                 .await
                 .expect("Background task panicked or was aborted");
             tracing::info!(target: "sqllogictest::wait", ?name, "async task completed");
-            let lost = lost_connection::<D>(&outcome);
             report_outcome(report, outcome)?;
-            if let Some(conn) = task.conn.filter(|_| !lost) {
+            if let Some(conn) = task.conn {
                 self.conn.add(name, conn);
             }
         }
@@ -2787,10 +2773,7 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                                 task.run_record_async_no_retry(record.clone()).await;
                             self.vars = task.context.vars.clone();
                             self.check_options = task.context.check_options.clone();
-                            let lost = verdict
-                                .as_ref()
-                                .is_err_and(|err| is_connection_failure::<D>(err));
-                            if let Some(conn) = task.conn.filter(|_| !lost) {
+                            if let Some(conn) = task.conn {
                                 self.conn.add(conn_name.clone(), conn);
                             }
                             let passed = verdict.is_ok();

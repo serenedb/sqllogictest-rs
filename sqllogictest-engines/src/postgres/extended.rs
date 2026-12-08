@@ -716,8 +716,8 @@ impl sqllogictest::AsyncDB for Postgres<Extended> {
         err.code().map(|s| s.code().to_owned())
     }
 
-    fn is_connection_error(err: &Self::Error) -> bool {
-        err.is_connection_error()
+    fn is_closed(&self) -> bool {
+        self.is_closed()
     }
 }
 

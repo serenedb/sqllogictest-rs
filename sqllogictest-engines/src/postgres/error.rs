@@ -21,16 +21,6 @@ impl PgDriverError {
             Self::Internal(_) | Self::Decode(_) => None,
         }
     }
-
-    pub fn is_connection_error(&self) -> bool {
-        match self {
-            Self::Postgres(e) => {
-                e.is_closed() || e.source().is_some_and(|cause| cause.is::<std::io::Error>())
-            }
-            Self::Internal(_) => true,
-            Self::Decode(_) => false,
-        }
-    }
 }
 
 impl std::fmt::Display for PgDriverError {

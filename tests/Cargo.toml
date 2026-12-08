@@ -52,3 +52,7 @@ path = "./reporting/reporting.rs"
 [[test]]
 name = "duckdb_records"
 path = "./duckdb_records/duckdb_records.rs"
+
+[[test]]
+name = "connection"
+path = "./connection/connection.rs"
