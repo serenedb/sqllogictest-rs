@@ -8,6 +8,10 @@ use pg_interval::Interval;
 use postgres_types::{FromSql, Kind, PgLsn, ToSql, Type};
 use sqllogictest::{DBOutput, DefaultColumnType};
 
+use crate::pg_text::{
+    civil_from_days, float4out_to_str, float8out_to_str, format_time, hex, push_array_element,
+    push_record_field, utc_offset, MICROS_PER_DAY,
+};
 use crate::postgres::error::PgDriverError;
 
 use super::{Extended, Postgres, Result};
@@ -50,8 +54,8 @@ fn render(ty: &Type, raw: &[u8]) -> Option<String> {
         Type::INT8 => i64::from_be_bytes(raw.try_into().ok()?).to_string(),
         Type::OID | Type::XID | Type::CID => u32::from_be_bytes(raw.try_into().ok()?).to_string(),
         Type::XID8 => u64::from_be_bytes(raw.try_into().ok()?).to_string(),
-        Type::FLOAT4 => float4out_to_str(&f32::from_be_bytes(raw.try_into().ok()?)),
-        Type::FLOAT8 => float8out_to_str(&f64::from_be_bytes(raw.try_into().ok()?)),
+        Type::FLOAT4 => float4out_to_str(f32::from_be_bytes(raw.try_into().ok()?)),
+        Type::FLOAT8 => float8out_to_str(f64::from_be_bytes(raw.try_into().ok()?)),
         Type::NUMERIC => numeric_to_string(raw)?,
         Type::TEXT
         | Type::VARCHAR
@@ -63,10 +67,7 @@ fn render(ty: &Type, raw: &[u8]) -> Option<String> {
         | Type::UNKNOWN => std::str::from_utf8(raw).ok()?.into(),
         Type::JSONB => serde_json::Value::from_sql(ty, raw).ok()?.to_string(),
         // It assumes that 'BYTEA_OUTPUT' variable is set to 'hex' (default value)
-        Type::BYTEA => raw.iter().fold("\\x".to_string(), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        }),
+        Type::BYTEA => format!("\\x{}", hex(raw, false)),
         // i32::MAX and i32::MIN days are ±infinity.
         Type::DATE => match i32::from_be_bytes(raw.try_into().ok()?) {
             i32::MAX => "infinity".into(),
@@ -149,14 +150,12 @@ fn render(ty: &Type, raw: &[u8]) -> Option<String> {
             Kind::Multirange(element) => render_multirange(element, raw)?,
             // The binary format carries the WKB bytes; the text format spells the same bytes as
             // upper-case hex, so render them identically.
-            _ if ty.name() == "geometry" => raw.iter().map(|byte| format!("{byte:02X}")).collect(),
+            _ if ty.name() == "geometry" => hex(raw, true),
             _ => return None,
         },
     };
     Some(text)
 }
-
-const MICROS_PER_DAY: i64 = 86_400_000_000;
 
 fn read_micros(raw: &[u8]) -> Option<i64> {
     Some(i64::from_be_bytes(raw.try_into().ok()?))
@@ -166,22 +165,6 @@ fn read_be_i32(buf: &[u8], pos: &mut usize) -> Option<i32> {
     let v = i32::from_be_bytes(buf.get(*pos..*pos + 4)?.try_into().ok()?);
     *pos += 4;
     Some(v)
-}
-
-// The proleptic Gregorian (year, month, day) `days` after 2000-01-01, PG's
-// epoch, for any day count the server sends: chrono stops at year 262143, and
-// SereneDB's dates reach millions of years.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 10_957 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (year, month, day)
 }
 
 // A date as PG prints it: years before 1 AD as "YYYY-MM-DD BC".
@@ -196,17 +179,6 @@ fn format_date(days: i64) -> String {
     match format_date_part(days) {
         (date, true) => date + " BC",
         (date, false) => date,
-    }
-}
-
-// A time of day as PG prints it, with fractional seconds only when nonzero,
-// trailing zeros trimmed; 24:00:00 stays 24:00:00.
-fn format_time(micros: i64) -> String {
-    let secs = micros / 1_000_000;
-    let base = format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
-    match micros % 1_000_000 {
-        0 => base,
-        frac => format!("{base}.{}", format!("{frac:06}").trim_end_matches('0')),
     }
 }
 
@@ -233,20 +205,11 @@ fn render_timetz(raw: &[u8]) -> Option<String> {
     if !(0..=MICROS_PER_DAY).contains(&micros) {
         return None;
     }
-    let time = format_time(micros);
-    let off = -zone; // UTC offset (east-positive)
-    let sign = if off < 0 { '-' } else { '+' };
-    let off = off.abs();
-    let (h, m, s) = (off / 3600, (off % 3600) / 60, off % 60);
-    // Minutes/seconds only when nonzero, matching PG's EncodeTimezone.
-    let suffix = if s != 0 {
-        format!("{sign}{h:02}:{m:02}:{s:02}")
-    } else if m != 0 {
-        format!("{sign}{h:02}:{m:02}")
-    } else {
-        format!("{sign}{h:02}")
-    };
-    Some(format!("{time}{suffix}"))
+    Some(format!(
+        "{}{}",
+        format_time(micros),
+        utc_offset(-i64::from(zone))
+    ))
 }
 
 fn numeric_to_string(raw: &[u8]) -> Option<String> {
@@ -441,7 +404,7 @@ fn render_geometric(ty: &Type, raw: &[u8]) -> Option<String> {
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|[x, y]| format!("({},{})", float8out_to_str(x), float8out_to_str(y)))
+            .map(|[x, y]| format!("({},{})", float8out_to_str(*x), float8out_to_str(*y)))
             .collect::<Vec<_>>()
             .join(",")
     };
@@ -456,9 +419,9 @@ fn render_geometric(ty: &Type, raw: &[u8]) -> Option<String> {
             let values = coordinates(raw, 3)?;
             Some(format!(
                 "{{{},{},{}}}",
-                float8out_to_str(&values[0]),
-                float8out_to_str(&values[1]),
-                float8out_to_str(&values[2])
+                float8out_to_str(values[0]),
+                float8out_to_str(values[1]),
+                float8out_to_str(values[2])
             ))
         }
         Type::LSEG => Some(format!("[{}]", points(&coordinates(raw, 4)?))),
@@ -468,7 +431,7 @@ fn render_geometric(ty: &Type, raw: &[u8]) -> Option<String> {
             Some(format!(
                 "<{},{}>",
                 points(&values[..2]),
-                float8out_to_str(&values[2])
+                float8out_to_str(values[2])
             ))
         }
         Type::PATH => {
@@ -506,22 +469,7 @@ fn render_record(raw: &[u8]) -> Option<String> {
             // composite or enum.
             None => render_record_or_text(bytes)?,
         };
-        let needs_quote = field.is_empty()
-            || field
-                .chars()
-                .any(|c| matches!(c, ',' | '(' | ')' | '"' | '\\') || c.is_ascii_whitespace());
-        if !needs_quote {
-            out.push_str(&field);
-            continue;
-        }
-        out.push('"');
-        for c in field.chars() {
-            if c == '"' || c == '\\' {
-                out.push(c);
-            }
-            out.push(c);
-        }
-        out.push('"');
+        push_record_field(&mut out, &field);
     }
     out.push(')');
     (pos == raw.len()).then_some(out)
@@ -621,23 +569,7 @@ fn format_array<'a>(
                 out.push_str("NULL");
                 continue;
             };
-            let needs_quote = text.is_empty()
-                || text.eq_ignore_ascii_case("null")
-                || text.chars().any(|c| {
-                    matches!(c, '{' | '}' | '"' | '\\') || c == delim || c.is_ascii_whitespace()
-                });
-            if !needs_quote {
-                out.push_str(text);
-                continue;
-            }
-            out.push('"');
-            for c in text.chars() {
-                if c == '"' || c == '\\' {
-                    out.push('\\');
-                }
-                out.push(c);
-            }
-            out.push('"');
+            push_array_element(out, text, delim);
         }
     }
     out.push('}');
@@ -657,52 +589,6 @@ fn placeholder_if_empty(value: String) -> String {
     } else {
         value
     }
-}
-
-fn split_exponential(exponential: &str) -> (&str, i32) {
-    let (mantissa, exponent) = exponential
-        .split_once('e')
-        .expect("exponential float formatting has an exponent");
-    (
-        mantissa,
-        exponent.parse().expect("float exponent is a number"),
-    )
-}
-
-fn scientific_to_str(mantissa: &str, exponent: i32) -> String {
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{mantissa}e{sign}{:02}", exponent.abs())
-}
-
-fn shortest_float_to_str(exponential: String, fixed: String, fixed_below: i32) -> String {
-    let (mantissa, exponent) = split_exponential(&exponential);
-    if (-4..fixed_below).contains(&exponent) {
-        fixed
-    } else {
-        scientific_to_str(mantissa, exponent)
-    }
-}
-
-fn special_float(value: f64) -> Option<String> {
-    if value.is_nan() {
-        Some("NaN".into())
-    } else if value == f64::INFINITY {
-        Some("Infinity".into())
-    } else if value == f64::NEG_INFINITY {
-        Some("-Infinity".into())
-    } else {
-        None
-    }
-}
-
-fn float4out_to_str(value: &f32) -> String {
-    special_float((*value).into())
-        .unwrap_or_else(|| shortest_float_to_str(format!("{value:e}"), value.to_string(), 6))
-}
-
-fn float8out_to_str(value: &f64) -> String {
-    special_float(*value)
-        .unwrap_or_else(|| shortest_float_to_str(format!("{value:e}"), value.to_string(), 15))
 }
 
 impl Postgres<Extended> {
@@ -884,38 +770,6 @@ mod inet_tests {
     fn rejects_truncated() {
         assert!(render(&Type::INET, &[2, 24, 0]).is_none());
         assert!(render(&Type::INET, &[2, 24, 0, 4, 192, 168]).is_none());
-    }
-}
-
-#[cfg(test)]
-mod float_tests {
-    use super::*;
-
-    #[test]
-    fn floats_like_float4out_and_float8out() {
-        assert_eq!(float4out_to_str(&999999.0), "999999");
-        assert_eq!(float4out_to_str(&1e6), "1e+06");
-        assert_eq!(float4out_to_str(&1223768.0), "1.223768e+06");
-        assert_eq!(float4out_to_str(&123456.7), "123456.7");
-        assert_eq!(float4out_to_str(&0.0001), "0.0001");
-        assert_eq!(float4out_to_str(&0.00001), "1e-05");
-        assert_eq!(float4out_to_str(&3.4028235e38), "3.4028235e+38");
-        assert_eq!(float4out_to_str(&f32::NEG_INFINITY), "-Infinity");
-        assert_eq!(float8out_to_str(&999999999999999.0), "999999999999999");
-        assert_eq!(float8out_to_str(&1e15), "1e+15");
-        assert_eq!(
-            float8out_to_str(&1000000000000000.5),
-            "1.0000000000000005e+15"
-        );
-        assert_eq!(float8out_to_str(&0.1), "0.1");
-        assert_eq!(float8out_to_str(&1.5e-7), "1.5e-07");
-        assert_eq!(float8out_to_str(&-0.0), "-0");
-        assert_eq!(
-            float8out_to_str(&1.7976931348623157e308),
-            "1.7976931348623157e+308"
-        );
-        assert_eq!(float8out_to_str(&f64::INFINITY), "Infinity");
-        assert_eq!(float8out_to_str(&f64::NAN), "NaN");
     }
 }
 

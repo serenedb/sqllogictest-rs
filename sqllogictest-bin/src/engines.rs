@@ -1,10 +1,15 @@
 use std::fmt::Display;
+use std::path::PathBuf;
+#[cfg(feature = "duckdb")]
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::ValueEnum;
 use sqllogictest::parser::{DBPort, SslMode};
 use sqllogictest::{AsyncDB, DBOutput, DefaultColumnType};
+#[cfg(feature = "duckdb")]
+use sqllogictest_engines::duckdb::{DuckDb, DuckDbDatabase};
 use sqllogictest_engines::external::ExternalDriver;
 use sqllogictest_engines::mysql::{MySql, MySqlConfig};
 use sqllogictest_engines::postgres::to_pg_ssl_mode;
@@ -21,6 +26,7 @@ pub enum EngineType {
     #[value(alias = "pg-wire-extended")]
     PostgresExtended,
     External,
+    Duckdb,
 }
 
 #[derive(Clone, Debug)]
@@ -29,6 +35,54 @@ pub enum EngineConfig {
     Postgres,
     PostgresExtended,
     External(String),
+    Duckdb(DuckDbConfig),
+}
+
+#[derive(Clone, Debug)]
+pub struct DuckDbConfig {
+    #[cfg(feature = "duckdb")]
+    extensions: Option<PathBuf>,
+    #[cfg(feature = "duckdb")]
+    database: Option<Arc<DuckDbDatabase>>,
+}
+
+impl DuckDbConfig {
+    #[cfg(feature = "duckdb")]
+    pub fn new(extensions: Option<PathBuf>) -> anyhow::Result<Self> {
+        Ok(Self {
+            extensions,
+            database: None,
+        })
+    }
+
+    #[cfg(not(feature = "duckdb"))]
+    pub fn new(_extensions: Option<PathBuf>) -> anyhow::Result<Self> {
+        anyhow::bail!("this sqllogictest is built without the `duckdb` feature")
+    }
+}
+
+impl EngineConfig {
+    pub fn for_file(&self) -> anyhow::Result<Self> {
+        match self {
+            #[cfg(feature = "duckdb")]
+            EngineConfig::Duckdb(config) => Ok(EngineConfig::Duckdb(DuckDbConfig {
+                extensions: config.extensions.clone(),
+                database: Some(DuckDbDatabase::open(config.extensions.as_deref())?),
+            })),
+            other => Ok(other.clone()),
+        }
+    }
+
+    pub fn has_server(&self) -> bool {
+        !matches!(self, EngineConfig::Duckdb(_))
+    }
+
+    pub fn database_name(&self, configured: &str) -> String {
+        match self {
+            EngineConfig::Duckdb(_) => "memory".into(),
+            _ => configured.into(),
+        }
+    }
 }
 
 impl Display for EngineConfig {
@@ -38,6 +92,7 @@ impl Display for EngineConfig {
             EngineConfig::Postgres => write!(f, "pg-wire-simple"),
             EngineConfig::PostgresExtended => write!(f, "pg-wire-extended"),
             EngineConfig::External(cmd) => write!(f, "external({cmd})"),
+            EngineConfig::Duckdb(_) => write!(f, "duckdb"),
         }
     }
 }
@@ -47,6 +102,8 @@ pub(crate) enum Engines {
     Postgres(PostgresSimple),
     PostgresExtended(PostgresExtended),
     External(ExternalDriver),
+    #[cfg(feature = "duckdb")]
+    Duckdb(DuckDb),
 }
 
 impl From<&DBConfig> for MySqlConfig {
@@ -152,7 +209,32 @@ pub(crate) async fn connect(
                     .map_err(EnginesError::without_state)?,
             )
         }
+        EngineConfig::Duckdb(config) => {
+            if user.is_some() || password.is_some() || database.is_some() {
+                return Err(EnginesError::without_state(anyhow::anyhow!(
+                    "the duckdb engine has no users, passwords or other databases"
+                )));
+            }
+            connect_duckdb(config)?
+        }
     })
+}
+
+#[cfg(feature = "duckdb")]
+fn connect_duckdb(config: &DuckDbConfig) -> Result<Engines, EnginesError> {
+    let database = config.database.clone().ok_or_else(|| {
+        EnginesError::without_state(anyhow::anyhow!("the duckdb engine has no database open"))
+    })?;
+    Ok(Engines::Duckdb(
+        DuckDb::connect(database).map_err(EnginesError::without_state)?,
+    ))
+}
+
+#[cfg(not(feature = "duckdb"))]
+fn connect_duckdb(_config: &DuckDbConfig) -> Result<Engines, EnginesError> {
+    Err(EnginesError::without_state(anyhow::anyhow!(
+        "this sqllogictest is built without the `duckdb` feature"
+    )))
 }
 
 #[derive(Debug)]
@@ -191,6 +273,8 @@ macro_rules! dispatch_engines {
             Engines::Postgres($inner) => $body,
             Engines::PostgresExtended($inner) => $body,
             Engines::External($inner) => $body,
+            #[cfg(feature = "duckdb")]
+            Engines::Duckdb($inner) => $body,
         }
     }};
 }

@@ -45,7 +45,13 @@ You can find more options in `sqllogictest --help` .
 
 > **Note**
 >
-> Currently only postgres and mysql are supported in the CLI tool.
+> The CLI tool supports postgres, mysql and, built with the `duckdb` feature, duckdb.
+
+### The duckdb engine
+
+`--engine duckdb` runs each file on a new in-memory database of DuckDB's C library, all connections of the file on that database, as DuckDB's own runner does. It prints values as SereneDB sends them in the PostgreSQL protocol's text format, so one expected result serves both: the time zone starts as `Etc/UTC`, a failure is DuckDB's error message. Values of types SereneDB never sends (`UNION`, `VARIANT`, `BIGNUM`, the inet extension's `INET`) fail the query.
+
+The engine links DuckDB's shared library: build with `DUCKDB_LIB_DIR=<the directory of libduckdb.so> cargo build --features duckdb`, and test with `cargo test -p sqllogictest-engines --features duckdb`. Extensions load from `--duckdb-extensions <dir>` (or `SLT_DUCKDB_EXTENSIONS`) and are never installed.
 
 ## `.slt` Test File Format Cookbook
 

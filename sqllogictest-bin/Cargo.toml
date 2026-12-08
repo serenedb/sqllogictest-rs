@@ -12,6 +12,9 @@ description = "Sqllogictest CLI."
 name = "sqllogictest"
 path = "src/main.rs"
 
+[features]
+duckdb = ["sqllogictest-engines/duckdb"]
+
 [dependencies]
 sqllogictest = { path = "../sqllogictest", version = "0.29" }
 sqllogictest-engines = { path = "../sqllogictest-engines", version = "0.29" }

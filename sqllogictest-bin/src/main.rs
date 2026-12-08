@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::Local;
 use clap::{Arg, ArgAction, CommandFactory, FromArgMatches, Parser, ValueEnum};
 use console::style;
-use engines::{EngineConfig, EngineType};
+use engines::{DuckDbConfig, EngineConfig, EngineType};
 use fancy_regex::Regex;
 use futures::StreamExt;
 use itertools::Itertools;
@@ -59,6 +59,10 @@ struct Opt {
     /// [`DBConfig`].
     #[clap(long, env)]
     external_engine_command_template: Option<String>,
+
+    /// The directory the duckdb engine loads DuckDB's extensions from; it never installs one.
+    #[clap(long, env = "SLT_DUCKDB_EXTENSIONS", value_name = "DIR")]
+    duckdb_extensions: Option<PathBuf>,
 
     /// Whether to enable colorful output.
     #[clap(
@@ -292,6 +296,7 @@ pub async fn main() -> Result<()> {
         files,
         engine,
         external_engine_command_template,
+        duckdb_extensions,
         color,
         jobs,
         keep_db_on_failure,
@@ -349,6 +354,7 @@ pub async fn main() -> Result<()> {
                 bail!("`--external-engine-command-template` is required for `--engine=external`")
             }
         }
+        EngineType::Duckdb => EngineConfig::Duckdb(DuckDbConfig::new(duckdb_extensions)?),
     };
 
     match color {
@@ -944,21 +950,28 @@ async fn create_task(
     config: DBConfig,
     job_tx: mpsc::Sender<TestJob>,
 ) -> Result<()> {
-    let mut db = engines::connect(
-        &engine,
-        &config,
-        SslMode::Disable,
-        DBPort::Plain,
-        None,
-        None,
-        None,
-    )
-    .await?;
+    let mut db = match engine.has_server() {
+        true => Some(
+            engines::connect(
+                &engine,
+                &config,
+                SslMode::Disable,
+                DBPort::Plain,
+                None,
+                None,
+                None,
+            )
+            .await?,
+        ),
+        false => None,
+    };
 
     for (db_name, filename) in tests {
-        let query = format!("CREATE DATABASE {db_name};");
-        if let Err(err) = db.run(&query).await {
-            eprintln!("({})  ignore error: {err}", query);
+        if let Some(db) = &mut db {
+            let query = format!("CREATE DATABASE {db_name};");
+            if let Err(err) = db.run(&query).await {
+                eprintln!("({})  ignore error: {err}", query);
+            }
         }
 
         if job_tx.send(TestJob { db_name, filename }).await.is_err() {
@@ -966,7 +979,9 @@ async fn create_task(
         }
     }
 
-    db.shutdown().await;
+    if let Some(mut db) = db {
+        db.shutdown().await;
+    }
 
     Ok(())
 }
@@ -1065,6 +1080,10 @@ async fn drop_task(
     // full restart -- many more attempts than reconnecting to an already-up
     // server.
     const CONNECT_RETRIES: usize = 10;
+    if !engine.has_server() {
+        while drop_rx.recv().await.is_some() {}
+        return Ok(());
+    }
     let mut connect_attempts = 0;
     let mut db = loop {
         match engines::connect(
@@ -1274,16 +1293,21 @@ async fn update_test_files(
     directives: Directives,
     show_discovered_tests: bool,
 ) -> Result<()> {
-    let mut db = engines::connect(
-        engine,
-        &config,
-        SslMode::Disable,
-        DBPort::Plain,
-        None,
-        None,
-        None,
-    )
-    .await?;
+    let mut db = match engine.has_server() {
+        true => Some(
+            engines::connect(
+                engine,
+                &config,
+                SslMode::Disable,
+                DBPort::Plain,
+                None,
+                None,
+                None,
+            )
+            .await?,
+        ),
+        false => None,
+    };
     let test_databases = if jobs.is_some() {
         test_db_names(files, show_discovered_tests)?
     } else {
@@ -1298,7 +1322,7 @@ async fn update_test_files(
         .map(|(db_name, _)| db_name)
         .cloned()
         .collect();
-    if jobs.is_some() {
+    if let (Some(_), Some(db)) = (jobs, &mut db) {
         for db_name in &db_names {
             let query = format!("CREATE DATABASE {db_name};");
             eprintln!("+ {query}");
@@ -1318,6 +1342,19 @@ async fn update_test_files(
             let failed_dbs = failed_dbs.clone();
             let labels = &labels;
             async move {
+                let engine = match engine.for_file() {
+                    Ok(engine) => engine,
+                    Err(err) => {
+                        let mut buffer = vec![];
+                        writeln!(buffer, "{}\n\n{err:?}\n", style("[FAILED]").red().bold())
+                            .expect("cannot write to buffer");
+                        return (
+                            buffer,
+                            Some(to_relative_path_display(&file.to_string_lossy())),
+                        );
+                    }
+                };
+                let engine = &engine;
                 let mut runner = Runner::new(|ssl_mode, port, user, password, database| {
                     engines::connect(engine, &config, ssl_mode, port, user, password, database)
                 });
@@ -1325,7 +1362,10 @@ async fn update_test_files(
                     runner.add_label(label);
                 }
                 directives.apply(&mut runner);
-                runner.set_var(well_known::DATABASE.to_owned(), db_name.clone());
+                runner.set_var(
+                    well_known::DATABASE.to_owned(),
+                    engine.database_name(&db_name),
+                );
                 let per_run_values = match jobs {
                     Some(_) => vec![db_name.clone()],
                     None => Vec::new(),
@@ -1364,7 +1404,7 @@ async fn update_test_files(
         failed_files.extend(failed);
     }
 
-    if jobs.is_some() {
+    if let (Some(_), Some(db)) = (jobs, &mut db) {
         let failed_dbs_guard = failed_dbs.lock().await;
         for db_name in db_names.iter() {
             if keep_db_on_failure && failed_dbs_guard.contains(db_name) {
@@ -1520,6 +1560,19 @@ async fn connect_and_run_test_file(
 
     // Hold until the current test is finished or cancelled.
     let _running = RUNNING_TESTS.read().await;
+    let engine = &match engine.for_file() {
+        Ok(engine) => engine,
+        Err(err) => {
+            writeln!(
+                out.0,
+                "{: <60} .. {}\n\n{err:?}\n",
+                filename.to_string_lossy(),
+                style("[FAILED]").red().bold(),
+            )
+            .unwrap();
+            return RunResult::Err(err);
+        }
+    };
     let mut runner = Runner::new(|ssl_mode, port, user, password, database| {
         engines::connect(engine, &config, ssl_mode, port, user, password, database)
     });
@@ -1527,7 +1580,10 @@ async fn connect_and_run_test_file(
         runner.add_label(label);
     }
     directives.apply(&mut runner);
-    runner.set_var(well_known::DATABASE.to_owned(), config.db.clone());
+    runner.set_var(
+        well_known::DATABASE.to_owned(),
+        engine.database_name(&config.db),
+    );
 
     let begin = Instant::now();
 
