@@ -38,19 +38,27 @@ fn error(message: impl Into<String>) -> DuckDbError {
     DuckDbError(message.into())
 }
 
+/// # Safety
+///
+/// `text` is null or points to a NUL-terminated string that stays valid during the call.
 unsafe fn text_of(text: *const c_char) -> String {
     if text.is_null() {
         return String::new();
     }
+    // SAFETY: the caller passes a valid NUL-terminated string.
     unsafe { CStr::from_ptr(text) }
         .to_string_lossy()
         .into_owned()
 }
 
+/// # Safety
+///
+/// `text` is null or a NUL-terminated string DuckDB allocated and hands over to the caller.
 unsafe fn take_text(text: *mut c_char) -> Option<String> {
     if text.is_null() {
         return None;
     }
+    // SAFETY: the caller owns a valid NUL-terminated string; it is read once, then freed once.
     let owned = unsafe { text_of(text) };
     unsafe { ffi::duckdb_free(text.cast()) };
     Some(owned)
@@ -58,6 +66,8 @@ unsafe fn take_text(text: *mut c_char) -> Option<String> {
 
 pub struct DuckDbDatabase(ffi::duckdb_database);
 
+// SAFETY: a duckdb_database is not tied to the thread that opened it, and DuckDB lets several
+// threads call duckdb_connect on one database at once, as the iterations of a concurrentloop do.
 unsafe impl Send for DuckDbDatabase {}
 unsafe impl Sync for DuckDbDatabase {}
 
@@ -98,7 +108,14 @@ impl DuckDbDatabase {
             return Err(error("cannot create a DuckDB configuration"));
         }
         config.set("autoinstall_known_extensions", "false")?;
-        config.set("autoload_known_extensions", "true")?;
+        config.set(
+            "autoload_known_extensions",
+            if extensions.is_some() {
+                "true"
+            } else {
+                "false"
+            },
+        )?;
         let mut raw = ptr::null_mut();
         let mut message = ptr::null_mut();
         if unsafe { ffi::duckdb_open_ext(ptr::null(), &mut raw, config.0, &mut message) } != SUCCESS
@@ -130,7 +147,11 @@ impl Drop for DuckDbDatabase {
 
 struct Connection(ffi::duckdb_connection);
 
+// SAFETY: a duckdb_connection is not tied to the thread that opened it. DuckDB runs the statements
+// of one connection one at a time under its context lock, so a statement a dropped run left
+// behind only delays the next one, and duckdb_interrupt may come from any thread at any time.
 unsafe impl Send for Connection {}
+unsafe impl Sync for Connection {}
 
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -228,6 +249,9 @@ enum Type {
 }
 
 impl Type {
+    /// # Safety
+    ///
+    /// `logical` is a valid logical type that outlives the call.
     unsafe fn of(logical: ffi::duckdb_logical_type) -> Type {
         let child = |raw| {
             let owned = LogicalType(raw);
@@ -335,11 +359,14 @@ impl Vector {
     }
 
     fn get<T: Copy>(self, row: usize) -> T {
+        // SAFETY: this module reads only rows below its chunk's size, as the column's own type.
         unsafe { *ffi::duckdb_vector_get_data(self.0).cast::<T>().add(row) }
     }
 
     fn bytes<'a>(self, row: usize) -> &'a [u8] {
         let string = self.get::<ffi::duckdb_string_t>(row);
+        // SAFETY: the row holds a VARCHAR or BLOB, inlined when at most 12 bytes long, otherwise
+        // behind a pointer that lives as long as the chunk the caller reads.
         unsafe {
             let length = string.value.inlined.length as usize;
             let data = if length <= 12 {
@@ -569,6 +596,10 @@ impl Connection {
         Ok(Self(raw))
     }
 
+    fn interrupt(&self) {
+        unsafe { ffi::duckdb_interrupt(self.0) };
+    }
+
     fn scalar(&self, sql: &str) -> Result<String> {
         match self.run(sql)? {
             DBOutput::Rows { rows, .. } if rows.len() == 2 && rows[1].len() == 1 => {
@@ -795,16 +826,26 @@ fn elements(
 }
 
 pub struct DuckDb {
-    connection: Option<Connection>,
+    connection: Option<Arc<Connection>>,
     _database: Arc<DuckDbDatabase>,
 }
 
 impl DuckDb {
     pub fn connect(database: Arc<DuckDbDatabase>) -> Result<Self> {
         Ok(Self {
-            connection: Some(Connection::open(&database)?),
+            connection: Some(Arc::new(Connection::open(&database)?)),
             _database: database,
         })
+    }
+}
+
+struct InterruptOnDrop(Option<Arc<Connection>>);
+
+impl Drop for InterruptOnDrop {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            connection.interrupt();
+        }
     }
 }
 
@@ -816,21 +857,22 @@ impl sqllogictest::AsyncDB for DuckDb {
     async fn run(&mut self, sql: &str) -> Result<DBOutput<Self::ColumnType>> {
         let connection = self
             .connection
-            .take()
+            .clone()
             .ok_or_else(|| error("the connection is closed"))?;
+        let mut interrupt = InterruptOnDrop(Some(connection.clone()));
         let sql = sql.to_owned();
-        let (connection, output) = tokio::task::spawn_blocking(move || {
-            let output = connection.run(&sql);
-            (connection, output)
+        let output = tokio::task::spawn_blocking(move || connection.run(&sql)).await;
+        interrupt.0 = None;
+        output.unwrap_or_else(|e| {
+            self.connection = None;
+            Err(error(format!("the DuckDB call failed: {e}")))
         })
-        .await
-        .map_err(|e| error(format!("the DuckDB call failed: {e}")))?;
-        self.connection = Some(connection);
-        output
     }
 
     async fn shutdown(&mut self) {
-        self.connection = None;
+        if let Some(connection) = self.connection.take() {
+            connection.interrupt();
+        }
     }
 
     fn engine_name(&self) -> &str {
@@ -849,6 +891,7 @@ impl sqllogictest::AsyncDB for DuckDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqllogictest::AsyncDB;
 
     fn interval(months: i32, days: i32, micros: i64) -> String {
         interval_text(ffi::duckdb_interval {
@@ -1082,6 +1125,43 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(failure.contains("tpch"), "{failure}");
+    }
+
+    #[test]
+    fn without_an_extension_directory_nothing_autoloads() {
+        let database = DuckDbDatabase::open(None).unwrap();
+        let connection = Connection::open(&database).unwrap();
+        assert_eq!(
+            values(
+                &connection,
+                "SELECT current_setting('autoload_known_extensions')"
+            ),
+            ["f"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_run_interrupts_its_statement() {
+        let mut db = DuckDb::connect(DuckDbDatabase::open(None).unwrap()).unwrap();
+        let endless = "SELECT sum(i) FROM range(1000000000000) t(i)";
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), db.run(endless))
+                .await
+                .is_err()
+        );
+        let connection = db.connection.clone().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&connection) > 2 {
+            if std::time::Instant::now() > deadline {
+                connection.interrupt();
+                panic!("the statement still runs");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(matches!(
+            db.run("SELECT 1").await,
+            Ok(DBOutput::Rows { .. })
+        ));
     }
 
     #[test]
