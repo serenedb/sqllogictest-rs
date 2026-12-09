@@ -47,6 +47,8 @@ You can find more options in `sqllogictest --help` .
 >
 > The CLI tool supports postgres, mysql and, built with the `duckdb` feature, duckdb.
 
+The postgres engines' driver names the statements it prepares `s<digits>` on the test's own connection, so a test never names its prepared statements `s<digits>`.
+
 ### The duckdb engine
 
 `--engine duckdb` runs each file on a new in-memory database of DuckDB's C library, all connections of the file on that database, as DuckDB's own runner does. It prints values as SereneDB sends them in the PostgreSQL protocol's text format, so one expected result serves both: the time zone starts as `Etc/UTC`, a failure is DuckDB's error message. Values of types SereneDB never sends (`UNION`, `VARIANT`, `BIGNUM`, the inet extension's `INET`) fail the query.
