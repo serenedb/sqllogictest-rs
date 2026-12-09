@@ -318,4 +318,11 @@ impl AsyncDB for Engines {
     fn is_closed(&self) -> bool {
         dispatch_engines!(self, e, { e.is_closed() })
     }
+
+    fn describe<'a>(
+        &'a mut self,
+        sql: &'a str,
+    ) -> futures::future::BoxFuture<'a, Option<Vec<Self::ColumnType>>> {
+        dispatch_engines!(self, e, { e.describe(sql) })
+    }
 }

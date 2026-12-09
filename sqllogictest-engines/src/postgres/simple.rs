@@ -6,7 +6,7 @@ use sqllogictest::{DBOutput, DefaultColumnType};
 
 use crate::postgres::error::PgDriverError;
 
-use super::{Postgres, Result, Simple};
+use super::{describe, Postgres, Result, Simple};
 
 #[async_trait]
 impl sqllogictest::AsyncDB for Postgres<Simple> {
@@ -72,6 +72,13 @@ impl sqllogictest::AsyncDB for Postgres<Simple> {
 
     async fn shutdown(&mut self) {
         self.shutdown().await;
+    }
+
+    fn describe<'a>(
+        &'a mut self,
+        sql: &'a str,
+    ) -> futures::future::BoxFuture<'a, Option<Vec<DefaultColumnType>>> {
+        Box::pin(async move { describe(self.client().ok()?, sql).await })
     }
 
     fn engine_name(&self) -> &str {

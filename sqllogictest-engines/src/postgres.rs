@@ -23,6 +23,39 @@ mod sealed {
 impl sealed::Protocol for Simple {}
 impl sealed::Protocol for Extended {}
 
+fn column_type(ty: &tokio_postgres::types::Type) -> sqllogictest::DefaultColumnType {
+    use sqllogictest::DefaultColumnType;
+    use tokio_postgres::types::{Kind, Type};
+    match *ty {
+        Type::INT2 | Type::INT4 | Type::INT8 | Type::OID => DefaultColumnType::Integer,
+        Type::NUMERIC => DefaultColumnType::Decimal,
+        Type::FLOAT4 | Type::FLOAT8 => DefaultColumnType::FloatingPoint,
+        Type::BOOL => DefaultColumnType::Boolean,
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => DefaultColumnType::Text,
+        _ => match ty.kind() {
+            Kind::Array(_) => DefaultColumnType::List,
+            _ => DefaultColumnType::Any,
+        },
+    }
+}
+
+async fn describe(
+    client: &tokio_postgres::Client,
+    sql: &str,
+) -> Option<Vec<sqllogictest::DefaultColumnType>> {
+    if sql.trim().trim_end_matches(';').contains(';') {
+        return None;
+    }
+    let statement = client.prepare(sql).await.ok()?;
+    Some(
+        statement
+            .columns()
+            .iter()
+            .map(|c| column_type(c.type_()))
+            .collect(),
+    )
+}
+
 pub fn to_pg_ssl_mode(mode: sqllogictest::SslMode) -> tokio_postgres::config::SslMode {
     match mode {
         sqllogictest::SslMode::Disable => tokio_postgres::config::SslMode::Disable,

@@ -373,6 +373,14 @@ reset label before
 
 The first query with a label stores its rows, sorted by its sort mode and without column names; every later query with that label must give the same rows. Expected rows under `----` are still checked when present; with flat values (`--flat-values`, sqlite's corpus) an empty `----` section expects no rows, as sqlite's runner reads it. `reset label` forgets the rows; a label nothing stored fails.
 
+### Extension: DuckDB's value comparison
+
+```text
+control comparemode duckdb
+```
+
+From this record on, a value that differs from the expected one as text still passes when DuckDB's runner accepts it: in an integer column both round to the same integer, in a numeric column both are the same number (`4950` and `4950.000000`), in a floating-point column the expected value is within 1% of the actual one, and in a boolean column both are true or false, spelled `t`, `true` or `1`, or `f`, `false` or `0`. `N values hashing to H` passes when the values printed as DuckDB prints them (booleans as `1`/`0` or `true`/`false`, floating-point numbers with `.0` or an exponent, arrays as `[a, b]`) hash to `H`. Column types come from the result, or, when the protocol gives none, from preparing the query. `control comparemode exact`, the default, compares text only.
+
 
 ## Used by
 

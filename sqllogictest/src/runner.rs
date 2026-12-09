@@ -27,9 +27,10 @@ use owo_colors::OwoColorize;
 use similar::{Change, ChangeTag, TextDiff};
 use tempfile::TempDir;
 
+use crate::duckdb_compare;
 use crate::parser::*;
 use crate::substitution::Substitution;
-use crate::{ColumnType, Connection as ConnectionName, Connections, MakeConnection};
+use crate::{ColumnType, Connection as ConnectionName, Connections, MakeConnection, ValueClass};
 
 /// Type-erased error type.
 type AnyError = Arc<dyn std::error::Error + Send + Sync>;
@@ -186,6 +187,13 @@ pub trait AsyncDB {
 
     fn is_closed(&self) -> bool {
         false
+    }
+
+    fn describe<'a>(
+        &'a mut self,
+        _sql: &'a str,
+    ) -> futures::future::BoxFuture<'a, Option<Vec<Self::ColumnType>>> {
+        Box::pin(std::future::ready(None))
     }
 }
 
@@ -763,6 +771,24 @@ fn line_matches(normalizer: Normalizer, line: &String, row: &[String]) -> bool {
             })
 }
 
+fn duckdb_value_matches(
+    normalizer: Normalizer,
+    actual: &str,
+    expected: &str,
+    class: ValueClass,
+) -> bool {
+    if normalizer(&expected.to_string()) == normalizer(&actual.to_string()) {
+        return true;
+    }
+    if let Some(regex) = ValueRegex::parse(expected) {
+        return regex.is_ok_and(|regex| regex.accepts(&unescape(actual)));
+    }
+    if contains_ignore_marker(expected) {
+        return match_with_ignore_marker(expected, actual);
+    }
+    duckdb_compare::values_match(actual.trim(), expected.trim(), class)
+}
+
 fn unescape(value: &str) -> String {
     let mut unescaped = String::with_capacity(value.len());
     let mut chars = value.chars();
@@ -913,6 +939,7 @@ pub struct CheckOptions<D: AsyncDB> {
     /// Maximum number of concurrently executing async tasks.
     /// Controlled by `control max-async-connections N` (0 resets to the default of 10).
     max_async_connections: usize,
+    compare_mode: CompareMode,
 }
 
 impl<D: AsyncDB> Clone for CheckOptions<D> {
@@ -928,6 +955,7 @@ impl<D: AsyncDB> Clone for CheckOptions<D> {
             flat_values: self.flat_values,
             always_async: self.always_async,
             max_async_connections: self.max_async_connections,
+            compare_mode: self.compare_mode,
         }
     }
 }
@@ -1549,7 +1577,9 @@ impl<D: AsyncDB> ConnectionTask<D> {
                     self.context.check_options.normalizer,
                     &actual_results,
                     &expected_results,
-                ) {
+                ) && !(self.context.check_options.compare_mode == CompareMode::DuckDB
+                    && self.matches_as_duckdb(types, &actual_results, &expected_results, sort_mode))
+                {
                     let output_rows = rows.iter().map(|strs| strs.iter().join("\t")).collect_vec();
                     let expected_snapshot = expected_results.join("\n");
                     let actual_snapshot = output_rows.join("\n");
@@ -1568,6 +1598,85 @@ impl<D: AsyncDB> ConnectionTask<D> {
             }
         }
         Ok(())
+    }
+
+    fn matches_as_duckdb(
+        &self,
+        types: &[D::ColumnType],
+        actual: &[Vec<String>],
+        expected: &[String],
+        sort_mode: Option<SortMode>,
+    ) -> bool {
+        let options = &self.context.check_options;
+        let classes = types.iter().map(ColumnType::value_class).collect_vec();
+        if let Some((count, hash)) = result_hash(expected) {
+            let Some(raw_rows) = &self.raw_rows else {
+                return false;
+            };
+            let expected = format!("{count} values hashing to {hash}");
+            return [false, true].into_iter().any(|true_false| {
+                let rendered = raw_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        if i == 0 {
+                            return row.clone();
+                        }
+                        row.iter()
+                            .enumerate()
+                            .map(|(j, value)| {
+                                let class = classes.get(j).copied().unwrap_or(ValueClass::Other);
+                                duckdb_compare::render(value, class, true_false)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let hashed = process_query_rows(
+                    rendered,
+                    sort_mode,
+                    options.show_column_names,
+                    options.flat_values,
+                    options.hash_threshold,
+                    types.len(),
+                );
+                matches!(hashed.as_slice(), [row] if row.len() == 1 && row[0] == expected)
+            });
+        }
+        if actual.len() != expected.len() {
+            return false;
+        }
+        let columns = classes.len().max(1);
+        let header = options.show_column_names
+            && !options.flat_values
+            && sort_mode != Some(SortMode::ValueSort);
+        let value_wise = options.result_mode == Some(ResultMode::ValueWise)
+            || options.flat_values
+            || sort_mode == Some(SortMode::ValueSort);
+        actual
+            .iter()
+            .zip(expected)
+            .enumerate()
+            .all(|(i, (row, line))| {
+                let cells = line.split('\t').collect_vec();
+                cells.len() == row.len()
+                    && row
+                        .iter()
+                        .zip(cells)
+                        .enumerate()
+                        .all(|(j, (actual, expected))| {
+                            let (column, in_header) = if value_wise {
+                                (i % columns, header && i < columns)
+                            } else {
+                                (j, header && i == 0)
+                            };
+                            let class = if in_header {
+                                ValueClass::Other
+                            } else {
+                                classes.get(column).copied().unwrap_or(ValueClass::Other)
+                            };
+                            duckdb_value_matches(options.normalizer, actual, expected, class)
+                        })
+            })
     }
 
     fn check_label(
@@ -1921,7 +2030,11 @@ impl<D: AsyncDB> ConnectionTask<D> {
                 }
                 .or(self.context.check_options.sort_mode);
                 if let QueryExpect::Results { label, results, .. } = &expected {
-                    if label.is_some() || result_file(results).is_some() {
+                    if label.is_some()
+                        || result_file(results).is_some()
+                        || (self.context.check_options.compare_mode == CompareMode::DuckDB
+                            && result_hash(results).is_some())
+                    {
                         self.raw_rows = Some(rows.clone());
                     }
                 }
@@ -1966,6 +2079,9 @@ impl<D: AsyncDB> ConnectionTask<D> {
                         } else {
                             n
                         };
+                    }
+                    Control::CompareMode(mode) => {
+                        self.context.check_options.compare_mode = mode;
                     }
                 }
 
@@ -2087,8 +2203,39 @@ impl<D: AsyncDB> ConnectionTask<D> {
         }
         let as_run = self.as_run(&record);
         let output = self.apply_record(record).await;
-        let verdict = self.check_output(as_run, &output);
-        (output, verdict)
+        let verdict = self.check_output(as_run.clone(), &output);
+        if verdict.is_ok() || self.context.check_options.compare_mode != CompareMode::DuckDB {
+            return (output, verdict);
+        }
+        let (
+            Record::Query { sql, .. },
+            RecordOutput::Query {
+                types,
+                rows,
+                error: None,
+            },
+        ) = (&as_run, &output)
+        else {
+            return (output, verdict);
+        };
+        if types.iter().any(|t| t.value_class() != ValueClass::Other) {
+            return (output, verdict);
+        }
+        let Some(conn) = self.conn.as_mut() else {
+            return (output, verdict);
+        };
+        match conn.describe(sql).await {
+            Some(described) if described.len() == types.len() => {
+                let output = RecordOutput::Query {
+                    types: described,
+                    rows: rows.clone(),
+                    error: None,
+                };
+                let verdict = self.check_output(as_run, &output);
+                (output, verdict)
+            }
+            _ => (output, verdict),
+        }
     }
 
     fn skipped_by_variables(&self, record: &Record<D::ColumnType>) -> Result<bool, TestError> {
@@ -2449,6 +2596,7 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                 flat_values: false,
                 always_async: false,
                 max_async_connections: DEFAULT_MAX_ASYNC_CONNECTIONS,
+                compare_mode: CompareMode::Exact,
             },
             vars: RunVariables {
                 labels: HashSet::new(),

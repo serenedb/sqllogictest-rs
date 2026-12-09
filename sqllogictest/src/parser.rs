@@ -32,6 +32,15 @@ pub(crate) fn result_file(results: &[String]) -> Option<&str> {
     }
 }
 
+pub(crate) fn result_hash(results: &[String]) -> Option<(usize, &str)> {
+    let [line] = results else {
+        return None;
+    };
+    let (count, hash) = line.trim().split_once(" values hashing to ")?;
+    let count = count.parse().ok()?;
+    (hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some((count, hash))
+}
+
 pub(crate) fn is_regex(text: &str) -> bool {
     text.starts_with(REGEX_PREFIX) || text.starts_with(NOT_REGEX_PREFIX)
 }
@@ -513,6 +522,7 @@ impl<T: ColumnType> std::fmt::Display for Record<T> {
                 Control::Substitution(s) => write!(f, "control substitution {}", s.as_str()),
                 Control::AlwaysAsync(s) => write!(f, "control always-async {}", s.as_str()),
                 Control::MaxAsyncConnections(n) => write!(f, "control max-async-connections {}", n),
+                Control::CompareMode(m) => write!(f, "control comparemode {}", m.as_str()),
             },
             Record::Condition(cond) => match cond {
                 Condition::OnlyIf { label, comments } => {
@@ -932,6 +942,7 @@ pub enum Control {
     /// Limit the number of concurrently executing async tasks.
     /// `0` clears the limit (unlimited).
     MaxAsyncConnections(usize),
+    CompareMode(CompareMode),
 }
 
 trait ControlItem: Sized {
@@ -1256,6 +1267,30 @@ impl ControlItem for ResultMode {
         match self {
             Self::RowWise => "rowwise",
             Self::ValueWise => "valuewise",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+pub enum CompareMode {
+    #[default]
+    Exact,
+    DuckDB,
+}
+
+impl ControlItem for CompareMode {
+    fn try_from_str(s: &str) -> Result<Self, ParseErrorKind> {
+        match s {
+            "exact" => Ok(Self::Exact),
+            "duckdb" => Ok(Self::DuckDB),
+            _ => Err(ParseErrorKind::InvalidControl(s.to_string())),
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::DuckDB => "duckdb",
         }
     }
 }
@@ -1805,6 +1840,10 @@ fn parse_inner<T: ColumnType>(
                 },
                 ["always-async", on_off] => match bool::try_from_str(on_off) {
                     Ok(on_off) => records.push(Record::Control(Control::AlwaysAsync(on_off))),
+                    Err(k) => return Err(k.at(loc)),
+                },
+                ["comparemode", mode] => match CompareMode::try_from_str(mode) {
+                    Ok(mode) => records.push(Record::Control(Control::CompareMode(mode))),
                     Err(k) => return Err(k.at(loc)),
                 },
                 ["max-async-connections", n] => match n.parse::<usize>() {

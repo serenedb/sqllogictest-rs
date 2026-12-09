@@ -17,7 +17,7 @@ use crate::pg_text::{
 };
 use crate::postgres::error::PgDriverError;
 
-use super::{Extended, Postgres, Result};
+use super::{column_type, describe, Extended, Postgres, Result};
 
 // A value of any type as the server sent it: tokio-postgres asks for the binary format.
 struct Raw<'a>(&'a [u8]);
@@ -679,6 +679,11 @@ impl sqllogictest::AsyncDB for Postgres<Extended> {
         let column_names_row: Vec<String> =
             stmt.columns().iter().map(|s| s.name().into()).collect();
         output.push(column_names_row);
+        let types: Vec<_> = stmt
+            .columns()
+            .iter()
+            .map(|c| column_type(c.type_()))
+            .collect();
 
         let zone = Zone::default();
         let mut zoned = vec![];
@@ -767,16 +772,23 @@ impl sqllogictest::AsyncDB for Postgres<Extended> {
             match rows.rows_affected() {
                 Some(rows) => Ok(DBOutput::StatementComplete(rows)),
                 None => Ok(DBOutput::Rows {
-                    types: vec![DefaultColumnType::Any; stmt.columns().len()],
+                    types,
                     rows: vec![],
                 }),
             }
         } else {
             Ok(DBOutput::Rows {
-                types: vec![DefaultColumnType::Any; output[0].len()],
+                types,
                 rows: output,
             })
         }
+    }
+
+    fn describe<'a>(
+        &'a mut self,
+        sql: &'a str,
+    ) -> futures::future::BoxFuture<'a, Option<Vec<DefaultColumnType>>> {
+        Box::pin(async move { describe(self.client().ok()?, sql).await })
     }
 
     async fn shutdown(&mut self) {

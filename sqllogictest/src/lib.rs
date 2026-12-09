@@ -52,6 +52,7 @@
 
 pub mod column_type;
 pub mod connection;
+mod duckdb_compare;
 pub mod harness;
 pub mod parser;
 pub mod runner;
