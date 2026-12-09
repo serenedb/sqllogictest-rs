@@ -981,7 +981,7 @@ async fn create_task(
 
     for (db_name, filename) in tests {
         if let Some(db) = &mut db {
-            let query = format!("CREATE DATABASE {db_name};");
+            let query = format!("CREATE DATABASE {};", quote_identifier(&engine, &db_name));
             if let Err(err) = db.run(&query).await {
                 eprintln!("({})  ignore error: {err}", query);
             }
