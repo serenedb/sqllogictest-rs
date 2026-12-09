@@ -3,6 +3,7 @@ use std::ffi::{c_char, CStr, CString};
 use std::path::Path;
 use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -172,6 +173,14 @@ struct Prepared(ffi::duckdb_prepared_statement);
 impl Drop for Prepared {
     fn drop(&mut self) {
         unsafe { ffi::duckdb_destroy_prepare(&mut self.0) };
+    }
+}
+
+struct Pending(ffi::duckdb_pending_result);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        unsafe { ffi::duckdb_destroy_pending(&mut self.0) };
     }
 }
 
@@ -610,6 +619,14 @@ impl Connection {
     }
 
     fn run(&self, sql: &str) -> Result<DBOutput<DefaultColumnType>> {
+        self.run_unless(sql, &AtomicBool::new(false))
+    }
+
+    fn run_unless(&self, sql: &str, dropped: &AtomicBool) -> Result<DBOutput<DefaultColumnType>> {
+        let check = || match dropped.load(Ordering::SeqCst) {
+            true => Err(error("the run was dropped")),
+            false => Ok(()),
+        };
         let text = cstring(sql)?;
         let mut extracted = Extracted(ptr::null_mut());
         let count =
@@ -625,6 +642,7 @@ impl Connection {
         let mut returned_rows = false;
         let mut changed = 0;
         for index in 0..count {
+            check()?;
             let mut prepared = Prepared(ptr::null_mut());
             if unsafe {
                 ffi::duckdb_prepare_extracted_statement(self.0, extracted.0, index, &mut prepared.0)
@@ -634,8 +652,15 @@ impl Connection {
                     text_of(ffi::duckdb_prepare_error(prepared.0))
                 }));
             }
+            let mut pending = Pending(ptr::null_mut());
+            if unsafe { ffi::duckdb_pending_prepared(prepared.0, &mut pending.0) } != SUCCESS {
+                return Err(error(unsafe {
+                    text_of(ffi::duckdb_pending_error(pending.0))
+                }));
+            }
+            check()?;
             let mut result = QueryResult(unsafe { std::mem::zeroed() });
-            if unsafe { ffi::duckdb_execute_prepared(prepared.0, &mut result.0) } != SUCCESS {
+            if unsafe { ffi::duckdb_execute_pending(pending.0, &mut result.0) } != SUCCESS {
                 return Err(error(unsafe {
                     text_of(ffi::duckdb_result_error(&mut result.0))
                 }));
@@ -839,11 +864,12 @@ impl DuckDb {
     }
 }
 
-struct InterruptOnDrop(Option<Arc<Connection>>);
+struct InterruptOnDrop(Option<Arc<Connection>>, Arc<AtomicBool>);
 
 impl Drop for InterruptOnDrop {
     fn drop(&mut self) {
         if let Some(connection) = self.0.take() {
+            self.1.store(true, Ordering::SeqCst);
             connection.interrupt();
         }
     }
@@ -859,9 +885,11 @@ impl sqllogictest::AsyncDB for DuckDb {
             .connection
             .clone()
             .ok_or_else(|| error("the connection is closed"))?;
-        let mut interrupt = InterruptOnDrop(Some(connection.clone()));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut interrupt = InterruptOnDrop(Some(connection.clone()), dropped.clone());
         let sql = sql.to_owned();
-        let output = tokio::task::spawn_blocking(move || connection.run(&sql)).await;
+        let output =
+            tokio::task::spawn_blocking(move || connection.run_unless(&sql, &dropped)).await;
         interrupt.0 = None;
         output.unwrap_or_else(|e| {
             self.connection = None;
@@ -1166,6 +1194,32 @@ mod tests {
             db.run("SELECT 1").await,
             Ok(DBOutput::Rows { .. })
         ));
+    }
+
+    #[test]
+    fn a_run_dropped_before_its_task_starts_runs_nothing() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut db = DuckDb::connect(DuckDbDatabase::open(None).unwrap()).unwrap();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || released.recv());
+            let endless = "SELECT sum(i) FROM range(1000000000000) t(i)";
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), db.run(endless))
+                    .await
+                    .is_err()
+            );
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(10), db.run("SELECT 1")).await,
+                Ok(Ok(DBOutput::Rows { .. }))
+            ));
+        });
     }
 
     #[test]
