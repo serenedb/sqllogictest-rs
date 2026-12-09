@@ -398,7 +398,7 @@ pub enum TestErrorKind {
     SystemFail { command: String, err: AnyError },
     #[error(
         "system command stdout mismatch:\n[command] {command}\n[Diff] (-expected|+actual)\n{}",
-        TextDiff::from_lines(.expected_stdout, .actual_stdout).iter_all_changes().format_with("\n", |diff, f| format_diff(&diff, f, false))
+        line_diff(.expected_stdout, .actual_stdout, false)
     )]
     SystemStdoutMismatch {
         command: String,
@@ -424,7 +424,7 @@ pub enum TestErrorKind {
     // Remember to also update [`TestErrorKindDisplay`] if this message is changed.
     #[error(
         "query result mismatch:\n[SQL] {sql}\n[Diff] (-expected|+actual)\n{}",
-        TextDiff::from_lines(.expected, .actual).iter_all_changes().format_with("\n", |diff, f| format_diff(&diff, f, false))
+        line_diff(.expected, .actual, false)
     )]
     QueryResultMismatch {
         sql: String,
@@ -452,7 +452,7 @@ pub enum TestErrorKind {
     LetFail { sql: String, err: LetError },
     #[error(
         "query result differs from the rows stored under label {label}:\n[SQL] {sql}\n[Diff] (-stored|+actual)\n{}",
-        TextDiff::from_lines(.expected, .actual).iter_all_changes().format_with("\n", |diff, f| format_diff(&diff, f, false))
+        line_diff(.expected, .actual, false)
     )]
     LabelMismatch {
         sql: String,
@@ -535,9 +535,7 @@ impl Display for TestErrorKindDisplay<'_> {
                 "query result mismatch:\n[SQL] {sql}\n[Diff] ({}|{})\n{}",
                 "-expected".bright_red(),
                 "+actual".bright_green(),
-                TextDiff::from_lines(expected, actual)
-                    .iter_all_changes()
-                    .format_with("\n", |diff, f| format_diff(&diff, f, true))
+                line_diff(expected, actual, true)
             ),
             TestErrorKind::QueryResultColumnsMismatch {
                 sql,
@@ -560,9 +558,7 @@ impl Display for TestErrorKindDisplay<'_> {
                 "query result differs from the rows stored under label {label}:\n[SQL] {sql}\n[Diff] ({}|{})\n{}",
                 "-stored".bright_red(),
                 "+actual".bright_green(),
-                TextDiff::from_lines(expected, actual)
-                    .iter_all_changes()
-                    .format_with("\n", |diff, f| format_diff(&diff, f, true))
+                line_diff(expected, actual, true)
             ),
             TestErrorKind::SystemStdoutMismatch {
                 command,
@@ -572,9 +568,7 @@ impl Display for TestErrorKindDisplay<'_> {
                 write!(
                     f,
                     "system command stdout mismatch:\n[command] {command}\n[Diff] (-expected|+actual)\n{}",
-                    TextDiff::from_lines(expected_stdout, actual_stdout)
-                        .iter_all_changes()
-                        .format_with("\n", |diff, f|{ format_diff(&diff, f, true)})
+                    line_diff(expected_stdout, actual_stdout, true)
                 )
             }
             TestErrorKind::CompositeMismatch { kinds } => {
@@ -592,6 +586,24 @@ impl Display for TestErrorKindDisplay<'_> {
             }
             _ => write!(f, "{}", self.error),
         }
+    }
+}
+
+const DIFF_TIMEOUT: Duration = Duration::from_secs(1);
+const DIFF_LINES: usize = 1000;
+
+fn line_diff(expected: &str, actual: &str, colorize: bool) -> String {
+    let diff = TextDiff::configure()
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(expected, actual);
+    let changes = diff.iter_all_changes().collect_vec();
+    let shown = changes
+        .iter()
+        .take(DIFF_LINES)
+        .format_with("\n", |change, f| format_diff(change, f, colorize));
+    match changes.len().saturating_sub(DIFF_LINES) {
+        0 => shown.to_string(),
+        more => format!("{shown}\n... {more} more lines"),
     }
 }
 
@@ -3398,6 +3410,17 @@ fn header_types<T: ColumnType>(
 mod tests {
     use super::*;
     use crate::DefaultColumnType;
+
+    #[test]
+    fn a_diff_of_large_results_that_share_nothing_ends_and_is_cut_short() {
+        let expected = (0..200_000).map(|i| format!("{i}\n")).collect::<String>();
+        let actual = (0..200_000).map(|i| format!("-{i}\n")).collect::<String>();
+        let start = std::time::Instant::now();
+        let diff = line_diff(&expected, &actual, false);
+        assert!(start.elapsed() < Duration::from_secs(30));
+        assert_eq!(diff.lines().count(), DIFF_LINES + 1);
+        assert!(diff.ends_with(&format!("... {} more lines", 400_000 - DIFF_LINES)));
+    }
 
     #[test]
     fn test_query_replacement_no_changes() {
