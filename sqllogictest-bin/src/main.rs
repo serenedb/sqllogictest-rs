@@ -618,6 +618,13 @@ fn test_db_name(test_case_name: String) -> String {
     format!("{test_case_prefix}_{random_id}").to_lowercase()
 }
 
+fn quote_identifier(engine: &EngineConfig, name: &str) -> String {
+    match engine {
+        EngineConfig::MySql => format!("`{}`", name.replace('`', "``")),
+        _ => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
+}
+
 /// Length of the directory prefix shared by every name, trimmed back to the
 /// last `/` so a path component is never split (`a/b/c1/d` and `a/b/c2/d` share
 /// `a/b/`, not `a/b/c`). Stripping it keeps the part of the path that actually
@@ -1156,7 +1163,10 @@ async fn drop_database_with_retry(
     max_retries: usize,
     retry_delay: Duration,
 ) -> Result<()> {
-    let query = format!("DROP DATABASE IF EXISTS {db_name};");
+    let query = format!(
+        "DROP DATABASE IF EXISTS {};",
+        quote_identifier(engine, db_name)
+    );
     let total_attempts = max_retries + 1;
 
     for attempt in 1..=total_attempts {
@@ -1330,7 +1340,7 @@ async fn update_test_files(
         .collect();
     if let (Some(_), Some(db)) = (jobs, &mut db) {
         for db_name in &db_names {
-            let query = format!("CREATE DATABASE {db_name};");
+            let query = format!("CREATE DATABASE {};", quote_identifier(engine, db_name));
             eprintln!("+ {query}");
             if let Err(err) = db.run(&query).await {
                 eprintln!("  ignore error: {err}");
@@ -1424,7 +1434,7 @@ async fn update_test_files(
                 );
                 continue;
             }
-            let query = format!("DROP DATABASE {db_name};");
+            let query = format!("DROP DATABASE {};", quote_identifier(engine, db_name));
             eprintln!("+ {query}");
             if let Err(err) = db.run(&query).await {
                 let err = err.to_string();
@@ -2074,10 +2084,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_database_name_is_the_lower_case_one_an_unquoted_create_database_makes() {
+    fn a_database_name_is_lower_case_as_unquoted_sql_folds_it() {
         let name = test_db_name("after_BEGIN_test".to_string());
         assert!(name.starts_with("after_begin_test_"), "{name}");
         assert_eq!(name, name.to_lowercase());
+    }
+
+    #[test]
+    fn a_database_name_no_unquoted_identifier_can_spell_is_quoted() {
+        for (file, prefix) in [
+            ("copy/csv/14512.test", "14512_test_"),
+            ("fuzzer/C_C++_API.test", "c_c++_api_test_"),
+        ] {
+            let databases = test_db_names(vec![PathBuf::from(file)], false).unwrap();
+            let name = &databases[0].0;
+            assert!(name.starts_with(prefix), "{name}");
+            for engine in [EngineConfig::Postgres, EngineConfig::PostgresExtended] {
+                assert_eq!(quote_identifier(&engine, name), format!("\"{name}\""));
+            }
+            assert_eq!(
+                quote_identifier(&EngineConfig::MySql, name),
+                format!("`{name}`")
+            );
+        }
+    }
+
+    #[test]
+    fn a_quoted_identifier_doubles_its_quote_character() {
+        assert_eq!(
+            quote_identifier(&EngineConfig::Postgres, "a\"b`c"),
+            "\"a\"\"b`c\""
+        );
+        assert_eq!(
+            quote_identifier(&EngineConfig::MySql, "a\"b`c"),
+            "`a\"b``c`"
+        );
     }
 
     /// Answers `select <value>` with the column `v` holding `value`, `fail <message>` with
