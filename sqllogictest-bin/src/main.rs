@@ -613,10 +613,9 @@ fn test_db_name(test_case_name: String) -> String {
         test_case_prefix = test_case_prefix[..MAX_DATABASE_NAME_LEN - RANDOM_LEN - 1].to_string();
     }
 
-    let random_id: String = rand::distributions::Alphanumeric
-        .sample_string(&mut rand::thread_rng(), RANDOM_LEN)
-        .to_lowercase();
-    format!("{test_case_prefix}_{random_id}")
+    let random_id: String =
+        rand::distributions::Alphanumeric.sample_string(&mut rand::thread_rng(), RANDOM_LEN);
+    format!("{test_case_prefix}_{random_id}").to_lowercase()
 }
 
 /// Length of the directory prefix shared by every name, trimmed back to the
@@ -2073,6 +2072,13 @@ mod tests {
     use sqllogictest::{DBOutput, DefaultColumnType};
 
     use super::*;
+
+    #[test]
+    fn a_database_name_is_the_lower_case_one_an_unquoted_create_database_makes() {
+        let name = test_db_name("after_BEGIN_test".to_string());
+        assert!(name.starts_with("after_begin_test_"), "{name}");
+        assert_eq!(name, name.to_lowercase());
+    }
 
     /// Answers `select <value>` with the column `v` holding `value`, `fail <message>` with
     /// that error, and `syntax <message>` with that error of SQL that does not parse.
