@@ -1036,6 +1036,13 @@ fn resolve_retry(
     Ok((attempts, backoff))
 }
 
+fn errored<T: ColumnType>(output: &RecordOutput<T>) -> bool {
+    matches!(
+        output,
+        RecordOutput::Query { error: Some(_), .. } | RecordOutput::Statement { error: Some(_), .. }
+    )
+}
+
 /// Hands `outcome` to `report`, unless its record did not run.
 fn report_outcome<T: ColumnType>(
     report: &mut impl FnMut(RecordOutcome<T>) -> Result<(), TestError>,
@@ -2510,6 +2517,7 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
             let (mut task, outcome) = handle
                 .await
                 .expect("Background task panicked or was aborted");
+            let (passed, errored) = (outcome.error.is_none(), errored(&outcome.output));
             report_outcome(report, outcome)?;
             match task.conn.take() {
                 Some(conn) if !conn.is_closed() => {
@@ -2518,7 +2526,11 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                     task.context.check_options = self.check_options.clone();
                     return Ok(task);
                 }
-                Some(conn) => self.conn.add(conn_name.clone(), conn),
+                Some(conn) => {
+                    self.conn
+                        .put(conn_name.clone(), conn, passed, errored)
+                        .await
+                }
                 None => {}
             }
         }
@@ -2580,9 +2592,10 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                 .await
                 .expect("Background task panicked or was aborted");
             tracing::info!(target: "sqllogictest::wait", ?name, "async task completed");
+            let (passed, errored) = (outcome.error.is_none(), errored(&outcome.output));
             report_outcome(report, outcome)?;
             if let Some(conn) = task.conn {
-                self.conn.add(name, conn);
+                self.conn.put(name, conn, passed, errored).await;
             }
         }
         for handle in anon_pending.drain(..) {
@@ -2773,10 +2786,12 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                                 task.run_record_async_no_retry(record.clone()).await;
                             self.vars = task.context.vars.clone();
                             self.check_options = task.context.check_options.clone();
-                            if let Some(conn) = task.conn {
-                                self.conn.add(conn_name.clone(), conn);
-                            }
                             let passed = verdict.is_ok();
+                            if let Some(conn) = task.conn {
+                                self.conn
+                                    .put(conn_name.clone(), conn, passed, errored(&output))
+                                    .await;
+                            }
                             if !passed && attempt + 1 < attempts {
                                 tracing::warn!(
                                     target: "sqllogictest::retry",
@@ -2820,7 +2835,9 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                     task.run_record(record).await.1?;
                     self.vars = task.context.vars.clone();
                     self.check_options = task.context.check_options.clone();
-                    self.conn.add(conn_name, task.conn.unwrap());
+                    self.conn
+                        .put(conn_name, task.conn.unwrap(), true, false)
+                        .await;
                 }
 
                 // ── System ───────────────────────────────────────────────────────────────

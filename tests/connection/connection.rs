@@ -14,6 +14,7 @@ struct Server {
 struct Session {
     server: Arc<Server>,
     generation: usize,
+    dropped: bool,
     value: String,
 }
 
@@ -40,7 +41,9 @@ impl sqllogictest::DB for Session {
             self.server.generation.fetch_add(1, Ordering::SeqCst);
             return Err(FakeError("connection closed".into()));
         }
-        if let Some(value) = sql.strip_prefix("set ") {
+        if sql == "drop" {
+            self.dropped = true;
+        } else if let Some(value) = sql.strip_prefix("set ") {
             self.value = value.to_owned();
         } else if let Some(value) = sql.strip_prefix("expect") {
             if self.value != value.trim() {
@@ -51,23 +54,29 @@ impl sqllogictest::DB for Session {
     }
 
     fn is_closed(&self) -> bool {
-        self.generation != self.server.generation.load(Ordering::SeqCst)
+        self.dropped || self.generation != self.server.generation.load(Ordering::SeqCst)
     }
+}
+
+fn runner(
+    server: &Arc<Server>,
+) -> sqllogictest::Runner<Session, impl sqllogictest::MakeConnection<Conn = Session>> {
+    let server = server.clone();
+    sqllogictest::Runner::new(move |_, _, _, _, _| {
+        server.sessions.fetch_add(1, Ordering::SeqCst);
+        let session = Session {
+            server: server.clone(),
+            generation: server.generation.load(Ordering::SeqCst),
+            dropped: false,
+            value: String::new(),
+        };
+        async move { Ok(session) }
+    })
 }
 
 fn run(script: &str) -> (Result<(), sqllogictest::TestError>, usize) {
     let server = Arc::new(Server::default());
-    let make = server.clone();
-    let mut runner = sqllogictest::Runner::new(move |_, _, _, _, _| {
-        make.sessions.fetch_add(1, Ordering::SeqCst);
-        let session = Session {
-            server: make.clone(),
-            generation: make.generation.load(Ordering::SeqCst),
-            value: String::new(),
-        };
-        async move { Ok(session) }
-    });
-    let result = runner.run_script_test(script);
+    let result = runner(&server).run_script_test(script);
     (result, server.sessions.load(Ordering::SeqCst))
 }
 
@@ -155,4 +164,49 @@ expect
 ");
     result.expect("the record after the async restart runs on a new session");
     assert_eq!(sessions, 2);
+}
+
+#[tokio::test]
+async fn a_session_closed_with_no_record_expecting_it_fails_the_next_record() {
+    let server = Arc::new(Server::default());
+    let records = sqllogictest::parse_with_name(
+        "\
+connection con1
+statement ok
+set b
+
+statement ok
+set a
+
+statement ok
+drop
+
+statement ok
+expect a
+
+statement ok
+expect
+
+connection con1
+statement ok
+expect b
+",
+        "test.slt",
+    )
+    .unwrap();
+    let mut errors = vec![];
+    runner(&server)
+        .run_multi_records_reporting(records, |outcome| {
+            errors.extend(outcome.error.map(|error| error.to_string()));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("connection closed") && errors[0].contains("test.slt:11"),
+        "{}",
+        errors[0]
+    );
+    assert_eq!(server.sessions.load(Ordering::SeqCst), 3);
 }
