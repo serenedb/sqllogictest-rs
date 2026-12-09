@@ -50,27 +50,40 @@ pub(crate) fn utc_offset(seconds: i64) -> String {
     }
 }
 
-fn split_exponential(exponential: &str) -> (&str, i32) {
-    let (mantissa, exponent) = exponential
-        .split_once('e')
-        .expect("exponential float formatting has an exponent");
-    (
-        mantissa,
-        exponent.parse().expect("float exponent is a number"),
-    )
-}
-
-fn scientific_to_str(mantissa: &str, exponent: i32) -> String {
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{mantissa}e{sign}{:02}", exponent.abs())
-}
-
-fn shortest_float_to_str(exponential: String, fixed: String, fixed_below: i32) -> String {
-    let (mantissa, exponent) = split_exponential(&exponential);
-    if (-4..fixed_below).contains(&exponent) {
-        fixed
+fn shortest_float_to_str(shortest: &str, fixed_below: i32) -> String {
+    let (sign, unsigned) = match shortest.strip_prefix('-') {
+        Some(unsigned) => ("-", unsigned),
+        None => ("", shortest),
+    };
+    let (mantissa, shift) = match unsigned.split_once('e') {
+        Some((mantissa, shift)) => (mantissa, shift.parse().expect("an integral exponent")),
+        None => (unsigned, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all = format!("{int}{frac}");
+    let significant = all.trim_start_matches('0');
+    let exponent = shift + int.len() as i32 - 1 - (all.len() - significant.len()) as i32;
+    let digits = significant.trim_end_matches('0');
+    if digits.is_empty() {
+        return format!("{sign}0");
+    }
+    if !(-4..fixed_below).contains(&exponent) {
+        let (first, rest) = digits.split_at(1);
+        let point = if rest.is_empty() { "" } else { "." };
+        let exponent_sign = if exponent < 0 { '-' } else { '+' };
+        return format!(
+            "{sign}{first}{point}{rest}e{exponent_sign}{:02}",
+            exponent.abs()
+        );
+    }
+    if exponent < 0 {
+        return format!("{sign}0.{}{digits}", "0".repeat((-exponent - 1) as usize));
+    }
+    let point = exponent as usize + 1;
+    if digits.len() <= point {
+        format!("{sign}{digits}{}", "0".repeat(point - digits.len()))
     } else {
-        scientific_to_str(mantissa, exponent)
+        format!("{sign}{}.{}", &digits[..point], &digits[point..])
     }
 }
 
@@ -88,12 +101,12 @@ fn special_float(value: f64) -> Option<String> {
 
 pub(crate) fn float4out_to_str(value: f32) -> String {
     special_float(value.into())
-        .unwrap_or_else(|| shortest_float_to_str(format!("{value:e}"), value.to_string(), 6))
+        .unwrap_or_else(|| shortest_float_to_str(ryu::Buffer::new().format_finite(value), 6))
 }
 
 pub(crate) fn float8out_to_str(value: f64) -> String {
     special_float(value)
-        .unwrap_or_else(|| shortest_float_to_str(format!("{value:e}"), value.to_string(), 15))
+        .unwrap_or_else(|| shortest_float_to_str(ryu::Buffer::new().format_finite(value), 15))
 }
 
 pub(crate) fn hex(bytes: &[u8], upper: bool) -> String {
@@ -155,6 +168,15 @@ mod tests {
         assert_eq!(float4out_to_str(0.00001), "1e-05");
         assert_eq!(float4out_to_str(3.4028235e38), "3.4028235e+38");
         assert_eq!(float4out_to_str(f32::NEG_INFINITY), "-Infinity");
+        assert_eq!(float4out_to_str(1.0 + 1.0 / 256.0), "1.0039062");
+        assert_eq!(float4out_to_str(2097152.0 + 0.25), "2.0971522e+06");
+        assert_eq!(
+            float8out_to_str(1125899906842624.0 + 0.25),
+            "1.1258999068426242e+15"
+        );
+        assert_eq!(float8out_to_str(5e-324), "5e-324");
+        assert_eq!(float8out_to_str(0.00012), "0.00012");
+        assert_eq!(float8out_to_str(123.0), "123");
         assert_eq!(float8out_to_str(999999999999999.0), "999999999999999");
         assert_eq!(float8out_to_str(1e15), "1e+15");
         assert_eq!(
