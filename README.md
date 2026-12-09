@@ -369,7 +369,7 @@ SELECT count(*) FROM t
 reset label before
 ```
 
-The first query with a label stores its rows, sorted by its sort mode and without column names; every later query with that label must give the same rows. Expected rows under `----` are still checked when present. `reset label` forgets the rows; a label nothing stored fails.
+The first query with a label stores its rows, sorted by its sort mode and without column names; every later query with that label must give the same rows. Expected rows under `----` are still checked when present; with flat values (`--flat-values`, sqlite's corpus) an empty `----` section expects no rows, as sqlite's runner reads it. `reset label` forgets the rows; a label nothing stored fails.
 
 
 ## Used by

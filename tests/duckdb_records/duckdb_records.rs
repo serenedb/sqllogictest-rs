@@ -39,6 +39,10 @@ impl AsyncDB for FakeDB {
                     rows: std::iter::once(header).chain(rows).collect(),
                 })
             }
+            "none" => Ok(DBOutput::Rows {
+                types: vec![DefaultColumnType::Any],
+                rows: vec![vec!["c1".to_owned()]],
+            }),
             "log" => {
                 self.log.lock().unwrap().push(argument.to_owned());
                 Ok(DBOutput::StatementComplete(0))
@@ -412,6 +416,34 @@ reset label q
             && messages[2].contains("test.slt:33"),
         "{}",
         messages[2]
+    );
+}
+
+#[tokio::test]
+async fn under_flat_values_a_labelled_query_without_values_expects_no_rows() {
+    let (_, errors) = run_with(
+        "\
+query T rowsort q
+rows 1
+----
+
+query T rowsort r
+none
+----
+",
+        1,
+        |runner| {
+            runner.with_show_column_names(false);
+            runner.with_flat_values(true);
+        },
+    )
+    .await;
+    let messages = messages(&errors);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].contains("query result mismatch") && messages[0].contains("test.slt:1"),
+        "{}",
+        messages[0]
     );
 }
 

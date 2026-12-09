@@ -1515,7 +1515,7 @@ impl<D: AsyncDB> ConnectionTask<D> {
                 let sort_mode = sort_mode.or(self.context.check_options.sort_mode);
                 if let Some(label) = &label {
                     self.check_label(&sql, &loc, label, sort_mode, types.len())?;
-                    if expected_results.is_empty() {
+                    if expected_results.is_empty() && !self.context.check_options.flat_values {
                         return Ok(());
                     }
                 }
