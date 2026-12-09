@@ -1831,7 +1831,7 @@ fn is_typo<D: AsyncDB>(
     let expects_success = matches!(
         record,
         Record::Statement {
-            expected: StatementExpect::Ok | StatementExpect::Count(_),
+            expected: StatementExpect::Ok | StatementExpect::Count(_) | StatementExpect::Maybe(_),
             ..
         } | Record::Query {
             expected: QueryExpect::Results { .. },
@@ -2306,6 +2306,9 @@ endloop
 statement ok
 syntax error at or near \"SELEC\"
 
+statement maybe conflict
+syntax error at or near \"SELEX\"
+
 query
 syntax error at or near \"FORM\"
 ----
@@ -2329,7 +2332,7 @@ old
         .await
         .unwrap_err();
         let error = format!("{error:?}");
-        assert!(error.contains("SELEC") && error.contains("FORM"));
+        assert!(error.contains("SELEC") && error.contains("SELEX") && error.contains("FORM"));
         assert_eq!(
             fs_err::read_to_string(&file).unwrap(),
             text.replace("\nold\n", "\nerror at or near \"WHERE\"\n")
