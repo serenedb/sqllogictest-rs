@@ -875,6 +875,10 @@ impl sqllogictest::AsyncDB for DuckDb {
         }
     }
 
+    fn is_closed(&self) -> bool {
+        self.connection.is_none()
+    }
+
     fn engine_name(&self) -> &str {
         "duckdb"
     }
