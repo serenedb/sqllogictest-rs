@@ -9,6 +9,8 @@ use sqllogictest::{DBOutput, DefaultColumnType};
 struct Server {
     generation: AtomicUsize,
     sessions: AtomicUsize,
+    startup: usize,
+    refusals: AtomicUsize,
 }
 
 struct Session {
@@ -39,6 +41,9 @@ impl sqllogictest::DB for Session {
         }
         if sql == "restart" {
             self.server.generation.fetch_add(1, Ordering::SeqCst);
+            self.server
+                .refusals
+                .store(self.server.startup, Ordering::SeqCst);
             return Err(FakeError("connection closed".into()));
         }
         if sql == "drop" {
@@ -63,14 +68,19 @@ fn runner(
 ) -> sqllogictest::Runner<Session, impl sqllogictest::MakeConnection<Conn = Session>> {
     let server = server.clone();
     sqllogictest::Runner::new(move |_, _, _, _, _| {
-        server.sessions.fetch_add(1, Ordering::SeqCst);
-        let session = Session {
-            server: server.clone(),
-            generation: server.generation.load(Ordering::SeqCst),
-            dropped: false,
-            value: String::new(),
+        let session = if server.refusals.load(Ordering::SeqCst) > 0 {
+            server.refusals.fetch_sub(1, Ordering::SeqCst);
+            Err(FakeError("connection refused".into()))
+        } else {
+            server.sessions.fetch_add(1, Ordering::SeqCst);
+            Ok(Session {
+                server: server.clone(),
+                generation: server.generation.load(Ordering::SeqCst),
+                dropped: false,
+                value: String::new(),
+            })
         };
-        async move { Ok(session) }
+        async move { session }
     })
 }
 
@@ -78,6 +88,51 @@ fn run(script: &str) -> (Result<(), sqllogictest::TestError>, usize) {
     let server = Arc::new(Server::default());
     let result = runner(&server).run_script_test(script);
     (result, server.sessions.load(Ordering::SeqCst))
+}
+
+fn run_restarting(
+    script: &str,
+    startup: usize,
+    retry_scale: f64,
+) -> Result<(), sqllogictest::TestError> {
+    let server = Arc::new(Server {
+        startup,
+        ..Server::default()
+    });
+    let mut runner = runner(&server);
+    runner.with_retry_scale(retry_scale);
+    runner.run_script_test(script)
+}
+
+#[test]
+fn a_retry_waits_for_a_restart_as_many_times_longer_as_its_scale() {
+    let script = "\
+statement error connection closed
+restart
+
+statement ok retry 2 backoff 0s
+expect
+";
+    run_restarting(script, 4, 1.0).expect_err("two attempts end while the server starts");
+    run_restarting(script, 4, 3.0).expect("six attempts outlast the four refused connections");
+}
+
+#[test]
+fn a_scaled_retry_waits_for_the_session_of_an_async_record_too() {
+    let script = "\
+connection con1
+statement async error connection closed
+restart
+
+connection con1
+statement async ok retry 2 backoff 0s
+expect
+
+wait
+";
+    run_restarting(script, 4, 1.0)
+        .expect_err("two connection attempts end while the server starts");
+    run_restarting(script, 4, 2.2).expect("4.4 attempts round up to the five that reach it");
 }
 
 #[test]

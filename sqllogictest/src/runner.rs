@@ -968,6 +968,13 @@ pub struct RunVariables {
     locals: RunnerLocals,
     substitution_on: bool,
     query_labels: Arc<Mutex<HashMap<String, Vec<Vec<String>>>>>,
+    retry_scale: f64,
+}
+
+impl RunVariables {
+    fn scale_attempts(&self, attempts: usize) -> usize {
+        ((attempts as f64 * self.retry_scale).ceil() as usize).max(1)
+    }
 }
 
 /// Substitute the input SQL or command with [`Substitution`], if enabled by `control
@@ -1019,7 +1026,7 @@ fn resolve_retry_params(retry: &Option<RetryConfig>, vars: &RunVariables) -> (us
             .and_then(|s| humantime::parse_duration(&s).ok())
             .unwrap_or(Duration::ZERO),
     };
-    (attempts, backoff)
+    (vars.scale_attempts(attempts), backoff)
 }
 
 fn resolve_retry(
@@ -1073,7 +1080,7 @@ fn resolve_retry(
         }
     };
 
-    Ok((attempts, backoff))
+    Ok((vars.scale_attempts(attempts), backoff))
 }
 
 fn errored<T: ColumnType>(output: &RecordOutput<T>) -> bool {
@@ -2603,6 +2610,7 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
                 locals: RunnerLocals::default(),
                 substitution_on: false,
                 query_labels: Default::default(),
+                retry_scale: 1.0,
             },
         }
     }
@@ -2654,6 +2662,10 @@ impl<D: AsyncDB, M: MakeConnection<Conn = D>> Runner<D, M> {
 
     pub fn with_flat_values(&mut self, flat_values: bool) {
         self.check_options.flat_values = flat_values;
+    }
+
+    pub fn with_retry_scale(&mut self, retry_scale: f64) {
+        self.vars.retry_scale = retry_scale;
     }
 
     /// Get the named connection from `pending` (if an in-flight task exists for it, wait for it

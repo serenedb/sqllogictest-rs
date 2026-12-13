@@ -157,6 +157,11 @@ struct Opt {
     #[clap(long, default_value_t = 0, value_name = "N")]
     hash_threshold: usize,
 
+    /// Multiply the attempts of every `retry` by FACTOR, rounded up: a server built to run
+    /// FACTOR times slower gets as long to reach what a record waits for.
+    #[clap(long, default_value_t = 1.0, value_name = "FACTOR")]
+    retry_scale: f64,
+
     /// Run only part K of N of every file (`K/N`, K from 1). Every record runs except the
     /// queries outside the K-th of N equal, contiguous shares of the file's queries: each
     /// query sees the state a run of the whole file gives it, and the N parts together run
@@ -360,6 +365,7 @@ pub async fn main() -> Result<()> {
         show_column_names,
         flat_values,
         hash_threshold,
+        retry_scale,
         part,
         partition_count,
         partition_id,
@@ -383,6 +389,7 @@ pub async fn main() -> Result<()> {
         show_column_names,
         flat_values,
         hash_threshold,
+        retry_scale,
     };
 
     let engine = match engine {
@@ -530,6 +537,7 @@ struct Directives {
     show_column_names: bool,
     flat_values: bool,
     hash_threshold: usize,
+    retry_scale: f64,
 }
 
 impl Directives {
@@ -537,6 +545,7 @@ impl Directives {
         runner.with_show_column_names(self.show_column_names);
         runner.with_flat_values(self.flat_values);
         runner.with_hash_threshold(self.hash_threshold);
+        runner.with_retry_scale(self.retry_scale);
     }
 }
 
