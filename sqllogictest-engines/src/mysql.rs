@@ -89,4 +89,8 @@ impl sqllogictest::AsyncDB for MySql {
             None
         }
     }
+
+    fn reports_sql_state(&self) -> bool {
+        true
+    }
 }
