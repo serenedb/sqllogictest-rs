@@ -1357,6 +1357,9 @@ fn parse_result_file(text: &str) -> Result<Vec<Vec<String>>, String> {
                 if !line.is_empty() || !value.is_empty() || quoted {
                     end_value(&mut line, &mut value, &mut quoted);
                     lines.push(std::mem::take(&mut line));
+                } else if lines.first().is_some_and(|header| header.len() == 1) {
+                    // An empty line in a file of one column is a row holding NULL, as DuckDB reads it.
+                    lines.push(vec!["NULL".to_owned()]);
                 }
             }
             '\r' if chars.peek() == Some(&'\n') => {}
@@ -1567,7 +1570,7 @@ impl<D: AsyncDB> ConnectionTask<D> {
                     }
                 }
                 if let Some(path) = result_file(&expected_results) {
-                    return self.check_result_file(sql, loc, path, sort_mode, types.len(), rows);
+                    return self.check_result_file(sql, loc, path, sort_mode, types, rows);
                 }
 
                 let actual_results = match self.context.check_options.result_mode {
@@ -1722,7 +1725,7 @@ impl<D: AsyncDB> ConnectionTask<D> {
         loc: Location,
         path: &str,
         sort_mode: Option<SortMode>,
-        num_types: usize,
+        types: &[D::ColumnType],
         rows: &[Vec<String>],
     ) -> Result<(), TestError> {
         let fail = |reason: String| {
@@ -1753,12 +1756,16 @@ impl<D: AsyncDB> ConnectionTask<D> {
             options.show_column_names,
             options.flat_values,
             options.hash_threshold,
-            num_types,
+            types.len(),
         );
-        if expected != rows {
+        let lines = expected.iter().map(|row| row.join("\t")).collect_vec();
+        if expected != rows
+            && !(options.compare_mode == CompareMode::DuckDB
+                && self.matches_as_duckdb(types, rows, &lines, sort_mode))
+        {
             return Err(TestErrorKind::QueryResultMismatch {
                 sql,
-                expected: expected.iter().map(|row| row.join("\t")).join("\n"),
+                expected: lines.join("\n"),
                 actual: rows.iter().map(|row| row.join("\t")).join("\n"),
             }
             .at(loc));

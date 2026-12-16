@@ -359,7 +359,7 @@ SELECT * FROM t
 <FILE>:data/t.csv
 ```
 
-The path is relative to the directory of the test file. Values are separated by `|`, `"` quotes a value, an empty value is NULL, and the first line is a header, which is not compared. The rows of the file go through the sort mode and the hash threshold like the rows of the query. `--override` never rewrites them.
+The path is relative to the directory of the test file. Values are separated by `|`, `"` quotes a value, an empty value is NULL, and the first line is a header, which is not compared. In a file of one column, an empty line is a row holding NULL, as DuckDB reads it. The rows of the file go through the sort mode and the hash threshold like the rows of the query, and under `control comparemode duckdb` they compare as DuckDB's runner does. `--override` never rewrites them.
 
 ### Extension: Query labels
 

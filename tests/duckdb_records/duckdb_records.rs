@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sqllogictest::{AsyncDB, DBOutput, DefaultColumnType, Runner, TestError};
+use sqllogictest::{AsyncDB, ColumnType, DBOutput, DefaultColumnType, Runner, TestError};
 
 struct FakeDB {
     log: Arc<Mutex<Vec<String>>>,
@@ -36,6 +36,21 @@ impl AsyncDB for FakeDB {
                 let header = (1..=rows[0].len()).map(|i| format!("c{i}")).collect();
                 Ok(DBOutput::Rows {
                     types: vec![DefaultColumnType::Any; rows[0].len()],
+                    rows: std::iter::once(header).chain(rows).collect(),
+                })
+            }
+            "typed" => {
+                let (letters, values) = argument.split_once(' ').unwrap();
+                let rows: Vec<Vec<String>> = values
+                    .split(';')
+                    .map(|row| row.split('|').map(str::to_owned).collect())
+                    .collect();
+                let header = (1..=rows[0].len()).map(|i| format!("c{i}")).collect();
+                Ok(DBOutput::Rows {
+                    types: letters
+                        .chars()
+                        .map(|c| DefaultColumnType::from_char(c).unwrap())
+                        .collect(),
                     rows: std::iter::once(header).chain(rows).collect(),
                 })
             }
@@ -594,6 +609,110 @@ log never
     .await;
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(log, ["run"]);
+}
+
+#[tokio::test]
+async fn results_in_a_file_compare_as_duckdb_in_its_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("r.csv"),
+        "qty|price\n380456|35785.70930693735\n",
+    )
+    .unwrap();
+    let test = dir.path().join("t.slt");
+    std::fs::write(
+        &test,
+        "\
+query DR
+typed DR 380456.00|35785.709306937344
+----
+<FILE>:r.csv
+
+control comparemode duckdb
+
+query DR
+typed DR 380456.00|35785.709306937344
+----
+<FILE>:r.csv
+
+query DR
+typed DR 380457.00|35785.709306937344
+----
+<FILE>:r.csv
+",
+    )
+    .unwrap();
+    let mut runner = Runner::new(MakeFakeDB {
+        log: Default::default(),
+        meeting: Arc::new(tokio::sync::Barrier::new(1)),
+    });
+    let mut errors = vec![];
+    runner
+        .run_multi_records_reporting(sqllogictest::parse_file(&test).unwrap(), |outcome| {
+            errors.extend(outcome.error);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let messages = messages(&errors);
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(
+        messages[0].contains("query result mismatch") && messages[0].contains("t.slt:1"),
+        "{}",
+        messages[0]
+    );
+    assert!(
+        messages[1].contains("query result mismatch") && messages[1].contains("t.slt:13"),
+        "{}",
+        messages[1]
+    );
+}
+
+#[tokio::test]
+async fn an_empty_line_in_a_file_of_one_column_is_a_null_row() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("one.csv"), "avg\n\n").unwrap();
+    std::fs::write(dir.path().join("two.csv"), "x\n1\n\n").unwrap();
+    let test = dir.path().join("t.slt");
+    std::fs::write(
+        &test,
+        "\
+query T
+rows NULL
+----
+<FILE>:one.csv
+
+query T
+rows 1;NULL
+----
+<FILE>:two.csv
+
+query T
+rows 1
+----
+<FILE>:two.csv
+",
+    )
+    .unwrap();
+    let mut runner = Runner::new(MakeFakeDB {
+        log: Default::default(),
+        meeting: Arc::new(tokio::sync::Barrier::new(1)),
+    });
+    let mut errors = vec![];
+    runner
+        .run_multi_records_reporting(sqllogictest::parse_file(&test).unwrap(), |outcome| {
+            errors.extend(outcome.error);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let messages = messages(&errors);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].contains("query result mismatch") && messages[0].contains("t.slt:11"),
+        "{}",
+        messages[0]
+    );
 }
 
 #[tokio::test]
