@@ -222,7 +222,7 @@ echo "foo" > "$__TEST_DIR__/foo.txt"
 
 > [!NOTE]
 >
-> When substitution is on, special characters need to be escaped, e.g., `\$` and `\\`.
+> When substitution is on, `\$` before a name or `{` writes a literal `$`. Any other backslash, and a `$` that starts no variable, stay as written.
 >
 > `system` commands don't support the advanced substitution features of the [subst](https://docs.rs/subst/latest/subst/) crate,
 > and excaping is also not needed.

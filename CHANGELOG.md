@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * bin: A file pattern that matches no file fails the run instead of passing with nothing run.
 * runner: Under `control comparemode duckdb`, the rows of a `<FILE>:` result compare as DuckDB's runner does, like rows under `----`.
 * runner: In a `<FILE>:` result of one column, an empty line is a row holding NULL, as DuckDB reads it.
+* runner: With substitution on, `\$` before a name or `{` writes a literal `$`, as the README says; other backslashes stay as written.
 
 ## [0.29.1] - 2026-02-13
 

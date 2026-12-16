@@ -37,6 +37,12 @@ check $__DATABASE__
 statement error No such variable
 check $NONEXISTENT_VARIABLE
 
+# `\$` before a name or `{` is a literal `$`
+query T
+select \$MY_USERNAME and \${MY_PASSWORD}
+----
+$MY_USERNAME and ${MY_PASSWORD}
+
 # disable substitution with `control`
 control substitution off
 

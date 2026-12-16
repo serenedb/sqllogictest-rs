@@ -40,6 +40,23 @@ fn now_string() -> String {
 /// `$letter`/`$_`) with a backslash, so `subst` keeps it literal instead of
 /// rejecting it. Runs after backslashes have already been doubled, so the
 /// backslash inserted here is the single one `subst` consumes as `\$` -> `$`.
+/// Doubles every backslash, so `subst` passes it through, except one that escapes a `$` starting a
+/// reference: `\$name` and `\${name}` are a literal `$name` and `${name}`.
+fn double_backslashes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        let mut next = rest.chars();
+        let escapes_reference = next.next() == Some('$')
+            && matches!(next.next(), Some('{' | 'a'..='z' | 'A'..='Z' | '_'));
+        out.push_str(if escapes_reference { "\\" } else { "\\\\" });
+    }
+    out.push_str(rest);
+    out
+}
+
 fn escape_bare_dollars(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -62,10 +79,11 @@ impl Substitution<'_> {
             // variable name", e.g. a regex end-anchor `[a-z]+$`). Pre-process so
             // `subst` still expands `$VAR` / `${VAR}` / `${VAR:-default}` but
             // passes everything else through verbatim:
-            //   * double every backslash, so each survives subst's un-escaping;
+            //   * double every backslash, so each survives subst's un-escaping,
+            //     except one before a reference: `\$name` stays a literal `$name`;
             //   * escape (with subst's `\$`) every `$` that does NOT begin a
             //     reference (`${` or `$letter`/`$_`), so it stays literal.
-            let escaped = input.replace('\\', "\\\\");
+            let escaped = double_backslashes(input);
             let escaped = escape_bare_dollars(&escaped);
             subst::substitute(&escaped, self).map_err(SubstError)
         } else {
