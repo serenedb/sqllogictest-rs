@@ -185,6 +185,10 @@ pub trait AsyncDB {
         None
     }
 
+    fn reports_sql_state(&self) -> bool {
+        false
+    }
+
     fn is_closed(&self) -> bool {
         false
     }
@@ -220,6 +224,10 @@ pub trait DB {
         None
     }
 
+    fn reports_sql_state(&self) -> bool {
+        false
+    }
+
     fn is_closed(&self) -> bool {
         false
     }
@@ -248,6 +256,10 @@ where
 
     fn error_sql_state(err: &Self::Error) -> Option<String> {
         D::error_sql_state(err)
+    }
+
+    fn reports_sql_state(&self) -> bool {
+        D::reports_sql_state(self)
     }
 
     fn is_closed(&self) -> bool {
@@ -1501,6 +1513,10 @@ impl<D: AsyncDB> ConnectionTask<D> {
         }
     }
 
+    fn reports_sql_state(&self) -> bool {
+        self.conn.as_ref().is_some_and(D::reports_sql_state)
+    }
+
     /// Compare processed query rows (or an error) against the expected outcome.
     /// `rows` must already be processed and escaped via [`process_query_rows`].
     fn compare_query_result(
@@ -1524,7 +1540,11 @@ impl<D: AsyncDB> ConnectionTask<D> {
                 let sqlstate = e
                     .downcast_ref::<D::Error>()
                     .and_then(|concrete_err| D::error_sql_state(concrete_err));
-                if !expected_error.is_match(&e.to_string(), sqlstate.as_deref()) {
+                if !expected_error.is_match(
+                    &e.to_string(),
+                    sqlstate.as_deref(),
+                    self.reports_sql_state(),
+                ) {
                     return Err(TestErrorKind::ErrorMismatch {
                         sql,
                         err: e,
@@ -2390,7 +2410,11 @@ impl<D: AsyncDB> ConnectionTask<D> {
                     let sqlstate = e
                         .downcast_ref::<D::Error>()
                         .and_then(|concrete_err| D::error_sql_state(concrete_err));
-                    if !expected_error.is_match(&e.to_string(), sqlstate.as_deref()) {
+                    if !expected_error.is_match(
+                        &e.to_string(),
+                        sqlstate.as_deref(),
+                        self.reports_sql_state(),
+                    ) {
                         return Err(TestErrorKind::ErrorMismatch {
                             sql,
                             err: Arc::clone(e),
@@ -3243,9 +3267,11 @@ pub enum UpdateMode {
 /// a new error is expected under `----`, matched as exact text.
 ///
 /// If an update is not supported or not necessary, returns `None`
+#[allow(clippy::too_many_arguments)]
 pub fn update_record_with_output<T: ColumnType>(
     record: &Record<T>,
     record_output: &RecordOutput<T>,
+    sqlstate: Option<&str>,
     col_separator: &str,
     validator: Validator,
     normalizer: Normalizer,
@@ -3363,14 +3389,35 @@ pub fn update_record_with_output<T: ColumnType>(
             (
                 Some(e),
                 StatementExpect::Error(expected_error) | StatementExpect::Maybe(expected_error),
-            ) if expected_error.is_match(&e.to_string(), None) => None,
+            ) if expected_error
+                .message()
+                .is_match(&e.to_string(), None, false) =>
+            {
+                expected_error
+                    .with_actual_sqlstate(sqlstate)
+                    .map(|error| Record::Statement {
+                        sql,
+                        expected: match record {
+                            Record::Statement {
+                                expected: StatementExpect::Maybe(_),
+                                ..
+                            } => StatementExpect::Maybe(error),
+                            _ => StatementExpect::Error(error),
+                        },
+                        loc,
+                        conditions,
+                        connection,
+                        retry,
+                        exec_async,
+                    })
+            }
             // Error mismatch, update expected error
             (Some(e), r) => {
                 let reference = match &r {
                     StatementExpect::Error(e) | StatementExpect::Maybe(e) => Some(e),
                     StatementExpect::Count(_) | StatementExpect::Ok => None,
                 };
-                let error = ExpectedError::from_actual_error(reference, &e.to_string());
+                let error = ExpectedError::from_actual_error(reference, &e.to_string(), sqlstate);
                 Some(Record::Statement {
                     sql,
                     expected: match r {
@@ -3400,9 +3447,21 @@ pub fn update_record_with_output<T: ColumnType>(
         ) => match (error, expected) {
             // Error match
             (Some(e), QueryExpect::Error(expected_error))
-                if expected_error.is_match(&e.to_string(), None) =>
+                if expected_error
+                    .message()
+                    .is_match(&e.to_string(), None, false) =>
             {
-                None
+                expected_error
+                    .with_actual_sqlstate(sqlstate)
+                    .map(|error| Record::Query {
+                        sql,
+                        expected: QueryExpect::Error(error),
+                        loc,
+                        conditions,
+                        connection,
+                        retry,
+                        exec_async,
+                    })
             }
             // Error mismatch
             (Some(e), r) => {
@@ -3415,6 +3474,7 @@ pub fn update_record_with_output<T: ColumnType>(
                     expected: QueryExpect::Error(ExpectedError::from_actual_error(
                         reference,
                         &e.to_string(),
+                        sqlstate,
                     )),
                     loc,
                     conditions,
@@ -3933,6 +3993,114 @@ Caused by:
     }
 
     #[test]
+    fn test_statement_error_gets_sqlstate() {
+        TestCase {
+            input: "statement error foo\n\
+                    insert into foo values(2);",
+            record_output: statement_output_error("foo"),
+            expected: Some(
+                "statement error (23505) foo\n\
+                 insert into foo values(2);",
+            ),
+        }
+        .run_with_sqlstate(Some("23505"), strict_column_validator)
+    }
+
+    #[test]
+    fn test_statement_error_without_message_gets_sqlstate() {
+        TestCase {
+            input: "statement error\n\
+                    insert into foo values(2);",
+            record_output: statement_output_error("foo"),
+            expected: Some(
+                "statement error (22012)\n\
+                 insert into foo values(2);",
+            ),
+        }
+        .run_with_sqlstate(Some("22012"), strict_column_validator)
+    }
+
+    #[test]
+    fn test_statement_error_new_error_with_sqlstate() {
+        TestCase {
+            input: "statement error (42P01) bar\n\
+                    insert into foo values(2);",
+            record_output: statement_output_error("foo"),
+            expected: Some(
+                "statement error (42703)\n\
+                 insert into foo values(2);\n\
+                 ----\n\
+                 TestError: foo",
+            ),
+        }
+        .run_with_sqlstate(Some("42703"), strict_column_validator)
+    }
+
+    #[test]
+    fn test_statement_error_keeps_sqlstate_of_error_without_one() {
+        TestCase {
+            input: "statement error (42P01) foo\n\
+                    insert into foo values(2);",
+            record_output: statement_output_error("foo"),
+            expected: None,
+        }
+        .run_with_sqlstate(None, strict_column_validator);
+        TestCase {
+            input: "statement error (42P01) bar\n\
+                    insert into foo values(2);",
+            record_output: statement_output_error("foo"),
+            expected: Some(
+                "statement error (42P01)\n\
+                 insert into foo values(2);\n\
+                 ----\n\
+                 TestError: foo",
+            ),
+        }
+        .run_with_sqlstate(None, strict_column_validator)
+    }
+
+    #[test]
+    fn test_statement_maybe_gets_sqlstate() {
+        TestCase {
+            input: "statement maybe foo\n\
+                    insert into foo values(2);",
+            record_output: statement_output_error("foo"),
+            expected: Some(
+                "statement maybe (40001) foo\n\
+                 insert into foo values(2);",
+            ),
+        }
+        .run_with_sqlstate(Some("40001"), strict_column_validator)
+    }
+
+    #[test]
+    fn test_query_error_sqlstate() {
+        TestCase {
+            input: "query error (42601)\n\
+                    select 1;\n\
+                    ----\n\
+                    TestError: foo",
+            record_output: query_output_error("foo"),
+            expected: None,
+        }
+        .run_with_sqlstate(Some("42601"), strict_column_validator);
+        TestCase {
+            input: "query error (42601)\n\
+                    select 1;\n\
+                    ----\n\
+                    TestError: foo",
+            record_output: query_output_error("foo"),
+            expected: Some(
+                "query error (22012)\n\
+                 select 1;\n\
+                 ----\n\
+                 TestError: foo",
+            ),
+        }
+        .run_with_sqlstate(Some("22012"), strict_column_validator)
+    }
+
+    #[test]
     fn test_statement_error_ok_to_error() {
         TestCase {
             // statement was ok
@@ -4363,6 +4531,15 @@ Caused by:
 
         #[track_caller]
         fn run_with(self, column_type_validator: ColumnTypeValidator<DefaultColumnType>) {
+            self.run_with_sqlstate(None, column_type_validator)
+        }
+
+        #[track_caller]
+        fn run_with_sqlstate(
+            self,
+            sqlstate: Option<&str>,
+            column_type_validator: ColumnTypeValidator<DefaultColumnType>,
+        ) {
             let Self {
                 input,
                 record_output,
@@ -4377,6 +4554,7 @@ Caused by:
             let output = update_record_with_output(
                 &input,
                 &record_output,
+                sqlstate,
                 " ",
                 default_validator,
                 default_normalizer,
@@ -4492,17 +4670,18 @@ Caused by:
         );
         assert!(err.is_match(
             r#"db error: ERROR: unrecognized configuration parameter "non_existed_variable""#,
-            None
+            None,
+            false
         ));
-        assert!(!err.is_match("some other error", None));
+        assert!(!err.is_match("some other error", None, false));
     }
 
     #[test]
     fn test_expected_error_multiline_ignore_trailing() {
         // Marker at end allows any trailing content
         let err = ExpectedError::Multiline("db error: ERROR: <slt:ignore>".to_string());
-        assert!(err.is_match("db error: ERROR: something unexpected here", None));
-        assert!(!err.is_match("completely different message", None));
+        assert!(err.is_match("db error: ERROR: something unexpected here", None, false));
+        assert!(!err.is_match("completely different message", None, false));
     }
 
     #[test]
