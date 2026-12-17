@@ -258,6 +258,27 @@ enum Type {
 }
 
 impl Type {
+    fn class(&self) -> DefaultColumnType {
+        match self {
+            Type::Bool => DefaultColumnType::Boolean,
+            Type::Int8
+            | Type::Int16
+            | Type::Int32
+            | Type::Int64
+            | Type::UInt8
+            | Type::UInt16
+            | Type::UInt32
+            | Type::UInt64
+            | Type::Int128
+            | Type::UInt128 => DefaultColumnType::Integer,
+            Type::Float | Type::Double => DefaultColumnType::FloatingPoint,
+            Type::Decimal { .. } => DefaultColumnType::Decimal,
+            Type::Text => DefaultColumnType::Text,
+            Type::List(_) | Type::Array(..) => DefaultColumnType::List,
+            _ => DefaultColumnType::Any,
+        }
+    }
+
     /// # Safety
     ///
     /// `logical` is a valid logical type that outlives the call.
@@ -639,6 +660,7 @@ impl Connection {
             return Ok(DBOutput::StatementComplete(0));
         }
         let mut rows = Vec::new();
+        let mut types = Vec::new();
         let mut returned_rows = false;
         let mut changed = 0;
         for index in 0..count {
@@ -668,7 +690,7 @@ impl Connection {
             match unsafe { ffi::duckdb_result_return_type(result.0) } {
                 ffi::duckdb_result_type_DUCKDB_RESULT_TYPE_QUERY_RESULT => {
                     returned_rows = true;
-                    self.read(&mut result, &mut rows)?;
+                    types = self.read(&mut result, &mut rows)?;
                 }
                 ffi::duckdb_result_type_DUCKDB_RESULT_TYPE_CHANGED_ROWS => {
                     changed = unsafe { ffi::duckdb_rows_changed(&mut result.0) };
@@ -679,13 +701,14 @@ impl Connection {
         if !returned_rows {
             return Ok(DBOutput::StatementComplete(changed));
         }
-        Ok(DBOutput::Rows {
-            types: vec![DefaultColumnType::Any; rows.first().map_or(0, Vec::len)],
-            rows,
-        })
+        Ok(DBOutput::Rows { types, rows })
     }
 
-    fn read(&self, result: &mut QueryResult, rows: &mut Vec<Vec<String>>) -> Result<()> {
+    fn read(
+        &self,
+        result: &mut QueryResult,
+        rows: &mut Vec<Vec<String>>,
+    ) -> Result<Vec<DefaultColumnType>> {
         let columns = unsafe { ffi::duckdb_column_count(&mut result.0) };
         let mut names = Vec::new();
         let mut types = Vec::new();
@@ -704,7 +727,7 @@ impl Connection {
         loop {
             let chunk = Chunk(unsafe { ffi::duckdb_fetch_chunk(result.0) });
             if chunk.0.is_null() {
-                return Ok(());
+                return Ok(types.iter().map(Type::class).collect());
             }
             let vectors: Vec<Vector> = (0..columns)
                 .map(|column| Vector(unsafe { ffi::duckdb_data_chunk_get_vector(chunk.0, column) }))
@@ -931,6 +954,34 @@ mod tests {
             days,
             micros,
         })
+    }
+
+    #[test]
+    fn classes() {
+        let class = |ty: Type| ty.class();
+        assert_eq!(class(Type::Bool), DefaultColumnType::Boolean);
+        assert_eq!(class(Type::Int8), DefaultColumnType::Integer);
+        assert_eq!(class(Type::UInt128), DefaultColumnType::Integer);
+        assert_eq!(class(Type::Float), DefaultColumnType::FloatingPoint);
+        assert_eq!(class(Type::Double), DefaultColumnType::FloatingPoint);
+        assert_eq!(
+            class(Type::Decimal {
+                width: ffi::DUCKDB_TYPE_DUCKDB_TYPE_BIGINT,
+                scale: 2
+            }),
+            DefaultColumnType::Decimal
+        );
+        assert_eq!(class(Type::Text), DefaultColumnType::Text);
+        assert_eq!(
+            class(Type::List(Box::new(Type::Double))),
+            DefaultColumnType::List
+        );
+        assert_eq!(
+            class(Type::Array(Box::new(Type::Int32), 3)),
+            DefaultColumnType::List
+        );
+        assert_eq!(class(Type::Date), DefaultColumnType::Any);
+        assert_eq!(class(Type::Null), DefaultColumnType::Any);
     }
 
     #[test]
