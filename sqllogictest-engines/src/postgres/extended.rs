@@ -620,15 +620,29 @@ impl Postgres<Extended> {
     // Intervals and reg* values print as the server prints them: pg_interval's
     // to_postgres() is not PG's interval text, and only the server knows the
     // names behind reg* OIDs.
-    async fn server_text(&mut self, sql: &str, value: &(dyn ToSql + Sync)) -> Result<String> {
-        Ok(self.client()?.query_one(sql, &[value]).await?.get(0))
-    }
-
-    async fn interval_text(&mut self, raw: &[u8]) -> Result<String> {
-        let interval =
-            Interval::from_sql(&Type::INTERVAL, raw).map_err(|_| decode_error(&Type::INTERVAL))?;
-        self.server_text("select ($1::INTERVAL)::varchar", &interval)
-            .await
+    async fn server_text(
+        &mut self,
+        ty: &Type,
+        raw: &[u8],
+        texts: &mut HashMap<(Type, Vec<u8>), String>,
+    ) -> Result<String> {
+        let key = (ty.clone(), raw.to_vec());
+        if let Some(text) = texts.get(&key) {
+            return Ok(text.clone());
+        }
+        let row = if *ty == Type::INTERVAL {
+            let interval = Interval::from_sql(ty, raw).map_err(|_| decode_error(ty))?;
+            self.client()?
+                .query_one("select ($1::INTERVAL)::varchar", &[&interval])
+                .await?
+        } else {
+            let oid = u32::from_sql(ty, raw).map_err(|_| decode_error(ty))?;
+            let sql = format!("select ($1::oid)::{}::varchar", ty.name());
+            self.client()?.query_one(&sql, &[&oid]).await?
+        };
+        let text: String = row.get(0);
+        texts.insert(key, text.clone());
+        Ok(text)
     }
 
     async fn timestamptz_texts(&mut self, mut micros: Vec<i64>) -> Result<HashMap<i64, String>> {
@@ -687,6 +701,7 @@ impl sqllogictest::AsyncDB for Postgres<Extended> {
 
         let zone = Zone::default();
         let mut zoned = vec![];
+        let mut texts = HashMap::new();
         while let Some(row) = rows.next().await {
             let row = row?;
             let mut row_vec = vec![];
@@ -700,21 +715,23 @@ impl sqllogictest::AsyncDB for Postgres<Extended> {
                     continue;
                 };
                 let text = match *ty {
-                    Type::INTERVAL => self.interval_text(raw).await?,
                     Type::INTERVAL_ARRAY => {
                         let array = parse_array(raw).ok_or_else(|| decode_error(ty))?;
-                        let mut texts = Vec::with_capacity(array.elements.len());
+                        let mut elements = Vec::with_capacity(array.elements.len());
                         for bytes in array.elements {
-                            texts.push(match bytes {
-                                Some(bytes) => Some(self.interval_text(bytes).await?),
+                            elements.push(match bytes {
+                                Some(bytes) => Some(
+                                    self.server_text(&Type::INTERVAL, bytes, &mut texts).await?,
+                                ),
                                 None => None,
                             });
                         }
                         let mut out = String::new();
-                        format_array(&mut out, &array.dims, &mut texts.iter(), ',');
+                        format_array(&mut out, &array.dims, &mut elements.iter(), ',');
                         out
                     }
-                    Type::REGTYPE
+                    Type::INTERVAL
+                    | Type::REGTYPE
                     | Type::REGPROC
                     | Type::REGPROCEDURE
                     | Type::REGOPER
@@ -724,11 +741,7 @@ impl sqllogictest::AsyncDB for Postgres<Extended> {
                     | Type::REGROLE
                     | Type::REGCONFIG
                     | Type::REGDICTIONARY
-                    | Type::REGCOLLATION => {
-                        let oid = u32::from_sql(ty, raw).map_err(|_| decode_error(ty))?;
-                        let sql = format!("select ($1::oid)::{}::varchar", ty.name());
-                        self.server_text(&sql, &oid).await?
-                    }
+                    | Type::REGCOLLATION => self.server_text(ty, raw, &mut texts).await?,
                     _ => {
                         let missing = zone.missing();
                         let text = render(ty, raw, &zone).ok_or_else(|| decode_error(ty))?;
