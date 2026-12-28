@@ -315,6 +315,10 @@ impl AsyncDB for Engines {
         err.sqlstate.clone()
     }
 
+    fn reports_sql_state(&self) -> bool {
+        dispatch_engines!(self, e, { e.reports_sql_state() })
+    }
+
     fn is_closed(&self) -> bool {
         dispatch_engines!(self, e, { e.is_closed() })
     }

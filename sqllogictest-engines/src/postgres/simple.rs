@@ -97,6 +97,10 @@ impl sqllogictest::AsyncDB for Postgres<Simple> {
         err.code().map(|s| s.code().to_owned())
     }
 
+    fn reports_sql_state(&self) -> bool {
+        true
+    }
+
     fn is_closed(&self) -> bool {
         self.is_closed()
     }

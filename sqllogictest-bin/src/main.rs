@@ -1872,6 +1872,77 @@ fn is_typo<D: AsyncDB>(
             .is_some_and(|state| state == SYNTAX_ERROR)
 }
 
+fn sqlstate_differs<D: AsyncDB>(
+    record: &Record<D::ColumnType>,
+    output: &RecordOutput<D::ColumnType>,
+) -> bool {
+    let (Record::Statement {
+        expected: StatementExpect::Error(expected) | StatementExpect::Maybe(expected),
+        ..
+    }
+    | Record::Query {
+        expected: QueryExpect::Error(expected),
+        ..
+    }) = record
+    else {
+        return false;
+    };
+    output_sqlstate::<D>(output).is_some_and(|state| expected.sqlstate() != Some(state.as_str()))
+}
+
+fn code_only_update<D: AsyncDB>(
+    record: &Record<D::ColumnType>,
+    output: &RecordOutput<D::ColumnType>,
+) -> Option<Option<Record<D::ColumnType>>> {
+    let (RecordOutput::Statement {
+        error: Some(error), ..
+    }
+    | RecordOutput::Query {
+        error: Some(error), ..
+    }) = output
+    else {
+        return None;
+    };
+    let mut updated = record.clone();
+    let (Record::Statement {
+        expected: StatementExpect::Error(expected) | StatementExpect::Maybe(expected),
+        ..
+    }
+    | Record::Query {
+        expected: QueryExpect::Error(expected),
+        ..
+    }) = &mut updated
+    else {
+        return None;
+    };
+    if !expected.message().is_match(&error.to_string(), None, false) {
+        return None;
+    }
+    let sqlstate = error
+        .downcast_ref::<D::Error>()
+        .and_then(D::error_sql_state);
+    let Some(with_sqlstate) = expected.with_actual_sqlstate(sqlstate.as_deref()) else {
+        return Some(None);
+    };
+    *expected = with_sqlstate;
+    Some(Some(updated))
+}
+
+fn output_sqlstate<D: AsyncDB>(output: &RecordOutput<D::ColumnType>) -> Option<String> {
+    let (RecordOutput::Statement {
+        error: Some(error), ..
+    }
+    | RecordOutput::Query {
+        error: Some(error), ..
+    }) = output
+    else {
+        return None;
+    };
+    error
+        .downcast_ref::<D::Error>()
+        .and_then(D::error_sql_state)
+}
+
 /// The test file `text` with each record `edits` names by its line edited, keeping the
 /// empty lines after a replaced record, as many as its new text needs at least. With `reformat`
 /// every record is written anew; otherwise the rest keeps its text.
@@ -1972,7 +2043,12 @@ where
         runner
             .run_multi_records_reporting(records.clone(), |outcome| {
                 *runs.entry(outcome.index).or_default() += 1;
-                if reformat || outcome.error.is_some() {
+                if reformat
+                    || outcome.error.is_some()
+                    || records
+                        .get(outcome.index)
+                        .is_some_and(|record| sqlstate_differs::<M::Conn>(record, &outcome.output))
+                {
                     outcomes.entry(outcome.index).or_default().push(outcome);
                 }
                 Ok(())
@@ -2016,9 +2092,14 @@ where
                         if is_typo::<M::Conn>(record, &outcome.output) {
                             return None;
                         }
+                        if let Some(update) = code_only_update::<M::Conn>(record, &outcome.output) {
+                            return update;
+                        }
+                        let sqlstate = output_sqlstate::<M::Conn>(&outcome.output);
                         update_record_with_output(
                             record,
                             &outcome.output.ignoring(&per_run_values),
+                            sqlstate.as_deref(),
                             "\t",
                             default_validator,
                             trim_normalizer,
@@ -2392,6 +2473,49 @@ old
         assert_eq!(
             fs_err::read_to_string(&file).unwrap(),
             text.replace("\nold\n", "\nerror at or near \"WHERE\"\n")
+                .replace(
+                    "statement error\nsyntax error at or near \"WHERE\"",
+                    "statement error (42601)\nsyntax error at or near \"WHERE\""
+                )
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_test_file_writes_the_sqlstate_into_a_passing_error_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sqlstate.slt");
+        let text = "\
+statement error
+syntax error at or near \"WHERE\"
+
+query error at or near
+syntax error at or near \"FROM\"
+
+statement error (42601)
+syntax error at or near \"GROUP\"
+
+statement error
+fail without a state
+
+statement error table db_\\w+\\.t does not exist
+syntax table db_x1y2.t does not exist
+";
+        fs_err::write(&file, text).unwrap();
+        let mut runner = Runner::new(|_, _, _, _, _| async { Ok(FakeDB) });
+        update_test_file(
+            &mut vec![],
+            &mut runner,
+            &file,
+            &UpdateMode::Override,
+            vec!["db_x1y2".to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs_err::read_to_string(&file).unwrap(),
+            text.replacen("statement error\n", "statement error (42601)\n", 1)
+                .replace("query error at or near", "query error (42601) at or near")
+                .replace("statement error table", "statement error (42601) table")
         );
     }
 

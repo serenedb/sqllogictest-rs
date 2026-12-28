@@ -805,29 +805,55 @@ pub enum ExpectedError {
     /// The actual error message that's exactly the same as the expected one is considered as a
     /// match.
     Multiline(String),
-    /// An expected SQL state code.
-    ///
-    /// The actual SQL state that matches the expected one is considered as a match.
-    SqlState(String),
+    SqlState(String, Box<ExpectedError>),
 }
 
 impl ExpectedError {
-    /// Parses an inline regex variant from tokens.
     fn parse_inline_tokens(tokens: &[&str]) -> Result<Self, ParseErrorKind> {
-        let joined = tokens.join(" ");
+        let (sqlstate, tokens) = Self::split_sqlstate(tokens);
+        Ok(Self::new(sqlstate, Self::new_inline(tokens.join(" "))?))
+    }
 
-        // Check if this is a SQLSTATE error pattern: error(<SQLSTATE>).
-        // SQLSTATE is exactly 5 characters: digits and uppercase letters (SQL standard).
-        if let Some(captures) = regex::Regex::new(r"^\(([0-9A-Z]{5})\)$")
-            .unwrap()
-            .captures(&joined)
-        {
-            if let Some(sqlstate) = captures.get(1) {
-                return Ok(Self::SqlState(sqlstate.as_str().to_string()));
-            }
+    fn split_sqlstate<'a, 'b>(tokens: &'a [&'b str]) -> (Option<String>, &'a [&'b str]) {
+        let sqlstate = tokens.first().and_then(|token| {
+            regex::Regex::new(r"^\(([0-9A-Z]{5})\)$")
+                .unwrap()
+                .captures(token)
+                .and_then(|captures| captures.get(1))
+                .map(|sqlstate| sqlstate.as_str().to_string())
+        });
+        match sqlstate {
+            Some(sqlstate) => (Some(sqlstate), &tokens[1..]),
+            None => (None, tokens),
         }
+    }
 
-        Self::new_inline(joined)
+    fn new(sqlstate: Option<String>, message: Self) -> Self {
+        match sqlstate {
+            Some(sqlstate) => Self::SqlState(sqlstate, Box::new(message)),
+            None => message,
+        }
+    }
+
+    pub fn message(&self) -> &Self {
+        match self {
+            Self::SqlState(_, message) => message,
+            message => message,
+        }
+    }
+
+    pub fn sqlstate(&self) -> Option<&str> {
+        match self {
+            Self::SqlState(sqlstate, _) => Some(sqlstate),
+            _ => None,
+        }
+    }
+
+    fn set_message(&mut self, message: Self) {
+        match self {
+            Self::SqlState(_, current) => **current = message,
+            current => *current = message,
+        }
     }
 
     /// Creates an inline expected error message from a regex string.
@@ -843,25 +869,24 @@ impl ExpectedError {
         }
     }
 
-    /// Returns whether it's an empty match.
     fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
+        matches!(self.message(), Self::Empty)
     }
 
-    /// Unparses the expected message after `statement`.
     fn fmt_inline(&self, f: &mut fmt::Formatter<'_>, keyword: &str) -> fmt::Result {
         write!(f, "{keyword}")?;
-        match self {
-            Self::Inline(regex) => write!(f, " {regex}")?,
-            Self::SqlState(sqlstate) => write!(f, " ({sqlstate})")?,
-            Self::Empty | Self::Multiline(_) => {}
+        if let Some(sqlstate) = self.sqlstate() {
+            write!(f, " ({sqlstate})")?;
+        }
+        if let Self::Inline(regex) = self.message() {
+            write!(f, " {regex}")?;
         }
         Ok(())
     }
 
     /// Unparses the expected message with `----`, if it's multiline.
     fn fmt_multiline(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Self::Multiline(results) = self {
+        if let Self::Multiline(results) = self.message() {
             writeln!(f, "{}", RESULTS_DELIMITER)?;
             writeln!(f, "{}", results.trim())?;
             writeln!(f)?; // another empty line to indicate the end of multiline message
@@ -869,8 +894,7 @@ impl ExpectedError {
         Ok(())
     }
 
-    /// Returns whether the given error message matches the expected one.
-    pub fn is_match(&self, err: &str, sqlstate: Option<&str>) -> bool {
+    pub fn is_match(&self, err: &str, sqlstate: Option<&str>, reports_sqlstate: bool) -> bool {
         match self {
             Self::Empty => true,
             Self::Inline(regex) => regex.is_match(err),
@@ -880,7 +904,13 @@ impl ExpectedError {
                 }
                 None => match_with_ignore_marker(results.trim(), err.trim()),
             },
-            Self::SqlState(expected_state) => sqlstate.is_some_and(|state| state == expected_state),
+            Self::SqlState(expected_state, message) => {
+                let state_matches = match sqlstate {
+                    Some(state) => state == expected_state,
+                    None => !reports_sqlstate,
+                };
+                state_matches && message.is_match(err, sqlstate, reports_sqlstate)
+            }
         }
     }
 
@@ -890,17 +920,33 @@ impl ExpectedError {
     /// The message is expected under `----` and matched as exact text, also when the
     /// reference is an inline regex: a reference under `----` keeps its `<slt:ignore>`
     /// markers where they still fit, so only the fragments that diverge change.
-    pub fn from_actual_error(reference: Option<&Self>, actual_err: &str) -> Self {
+    pub fn from_actual_error(
+        reference: Option<&Self>,
+        actual_err: &str,
+        actual_sqlstate: Option<&str>,
+    ) -> Self {
         let trimmed_err = actual_err.trim();
-        let body = match reference {
+        let body = match reference.map(Self::message) {
             Some(Self::Multiline(ref_body)) if contains_ignore_marker(ref_body) => {
                 align_with_ignore_marker_checked(ref_body.trim(), trimmed_err)
             }
             _ => trimmed_err.to_string(),
         };
+        let sqlstate = actual_sqlstate.or_else(|| reference.and_then(Self::sqlstate));
         // Even if the actual error is empty, we still use `Multiline` to indicate that
         // an exact empty error is expected, instead of any error by `Empty`.
-        Self::Multiline(body)
+        Self::new(sqlstate.map(str::to_owned), Self::Multiline(body))
+    }
+
+    pub fn with_actual_sqlstate(&self, actual_sqlstate: Option<&str>) -> Option<Self> {
+        let actual_sqlstate = actual_sqlstate?;
+        if self.sqlstate() == Some(actual_sqlstate) {
+            return None;
+        }
+        Some(Self::new(
+            Some(actual_sqlstate.to_owned()),
+            self.message().clone(),
+        ))
     }
 }
 
@@ -910,7 +956,9 @@ impl std::fmt::Display for ExpectedError {
             ExpectedError::Empty => write!(f, "(any)"),
             ExpectedError::Inline(regex) => write!(f, "(regex) {}", regex),
             ExpectedError::Multiline(results) => write!(f, "(multiline) {}", results.trim()),
-            ExpectedError::SqlState(sqlstate) => write!(f, "(sqlstate) {}", sqlstate),
+            ExpectedError::SqlState(sqlstate, message) => {
+                write!(f, "(sqlstate) {} {}", sqlstate, message)
+            }
         }
     }
 }
@@ -921,7 +969,7 @@ impl PartialEq for ExpectedError {
             (Self::Empty, Self::Empty) => true,
             (Self::Inline(l0), Self::Inline(r0)) => l0.as_str() == r0.as_str(),
             (Self::Multiline(l0), Self::Multiline(r0)) => l0 == r0,
-            (Self::SqlState(l0), Self::SqlState(r0)) => l0 == r0,
+            (Self::SqlState(l0, l1), Self::SqlState(r0, r1)) => l0 == r0 && l1 == r1,
             _ => false,
         }
     }
@@ -1636,11 +1684,15 @@ fn parse_inner<T: ColumnType>(
                             "error" => StatementExpect::Error(error),
                             _ => StatementExpect::Maybe(error),
                         };
-                        if res.len() == 4 && res[0] == "retry" && res[2] == "backoff" {
+                        let (sqlstate, retry) = ExpectedError::split_sqlstate(res);
+                        if retry.len() == 4 && retry[0] == "retry" && retry[2] == "backoff" {
                             // `statement error retry <num> backoff <duration>`
                             // To keep syntax simple, let's assume the error message must be
                             // multiline.
-                            (expect(ExpectedError::Empty), res)
+                            (
+                                expect(ExpectedError::new(sqlstate, ExpectedError::Empty)),
+                                retry,
+                            )
                         } else {
                             let error = ExpectedError::parse_inline_tokens(res)
                                 .map_err(|e| e.at(loc.clone()))?;
@@ -1664,8 +1716,9 @@ fn parse_inner<T: ColumnType>(
                     if let StatementExpect::Error(e) | StatementExpect::Maybe(e) = &mut expected {
                         // If no inline error message is specified, it might be a multiline error.
                         if e.is_empty() {
-                            *e =
-                                parse_multiline_error(&mut lines).map_err(|e| e.at(loc.clone()))?;
+                            e.set_message(
+                                parse_multiline_error(&mut lines).map_err(|e| e.at(loc.clone()))?,
+                            );
                         } else {
                             return Err(ParseErrorKind::DuplicatedErrorMessage.at(loc.clone()));
                         }
@@ -1695,11 +1748,18 @@ fn parse_inner<T: ColumnType>(
                 };
                 let (mut expected, res) = match res {
                     ["error", res @ ..] => {
-                        if res.len() == 4 && res[0] == "retry" && res[2] == "backoff" {
+                        let (sqlstate, retry) = ExpectedError::split_sqlstate(res);
+                        if retry.len() == 4 && retry[0] == "retry" && retry[2] == "backoff" {
                             // `query error retry <num> backoff <duration>`
                             // To keep syntax simple, let's assume
                             // the error message must be multiline.
-                            (QueryExpect::Error(ExpectedError::Empty), res)
+                            (
+                                QueryExpect::Error(ExpectedError::new(
+                                    sqlstate,
+                                    ExpectedError::Empty,
+                                )),
+                                retry,
+                            )
                         } else {
                             let error = ExpectedError::parse_inline_tokens(res)
                                 .map_err(|e| e.at(loc.clone()))?;
@@ -1772,8 +1832,10 @@ fn parse_inner<T: ColumnType>(
                         // If no inline error message is specified, it might be a multiline error.
                         QueryExpect::Error(e) => {
                             if e.is_empty() {
-                                *e = parse_multiline_error(&mut lines)
-                                    .map_err(|e| e.at(loc.clone()))?;
+                                e.set_message(
+                                    parse_multiline_error(&mut lines)
+                                        .map_err(|e| e.at(loc.clone()))?,
+                                );
                             } else {
                                 return Err(ParseErrorKind::DuplicatedErrorMessage.at(loc.clone()));
                             }
@@ -2351,32 +2413,67 @@ second line
     fn test_error_from_actual_error_is_under_delimiter() {
         let actual = "db error: ERROR: relation \"t\" does not exist (1.5)";
         let expected = ExpectedError::Multiline(actual.to_owned());
-        assert_eq!(ExpectedError::from_actual_error(None, actual), expected);
+        assert_eq!(
+            ExpectedError::from_actual_error(None, actual, None),
+            expected
+        );
         let inline = ExpectedError::new_inline("relation .* missing".to_owned()).unwrap();
         assert_eq!(
-            ExpectedError::from_actual_error(Some(&inline), actual),
+            ExpectedError::from_actual_error(Some(&inline), actual, None),
             expected
         );
         let ignoring =
             ExpectedError::Multiline("db error: ERROR: relation <slt:ignore> is gone".to_owned());
         assert_eq!(
-            ExpectedError::from_actual_error(Some(&ignoring), actual),
+            ExpectedError::from_actual_error(Some(&ignoring), actual, None),
             ExpectedError::Multiline(
                 "db error: ERROR: relation <slt:ignore> does not exist (1.5)".to_owned()
             )
+        );
+        let with_sqlstate = ExpectedError::SqlState("42P01".to_owned(), Box::new(expected.clone()));
+        assert_eq!(
+            ExpectedError::from_actual_error(None, actual, Some("42P01")),
+            with_sqlstate
+        );
+        assert_eq!(
+            ExpectedError::from_actual_error(
+                Some(&ExpectedError::SqlState(
+                    "42P01".to_owned(),
+                    Box::new(ignoring)
+                )),
+                actual,
+                None
+            ),
+            ExpectedError::SqlState(
+                "42P01".to_owned(),
+                Box::new(ExpectedError::Multiline(
+                    "db error: ERROR: relation <slt:ignore> does not exist (1.5)".to_owned()
+                ))
+            )
+        );
+        assert_eq!(
+            ExpectedError::from_actual_error(Some(&with_sqlstate), actual, Some("42703")),
+            ExpectedError::SqlState("42703".to_owned(), Box::new(expected))
         );
     }
 
     #[test]
     fn test_expected_error_sqlstate_format() {
-        assert!(matches!(
+        assert_eq!(
             ExpectedError::parse_inline_tokens(&["(42P01)"]).unwrap(),
-            ExpectedError::SqlState(s) if s == "42P01"
-        ));
-        assert!(matches!(
+            ExpectedError::SqlState("42P01".to_owned(), Box::new(ExpectedError::Empty))
+        );
+        assert_eq!(
             ExpectedError::parse_inline_tokens(&["(HY000)"]).unwrap(),
-            ExpectedError::SqlState(s) if s == "HY000"
-        ));
+            ExpectedError::SqlState("HY000".to_owned(), Box::new(ExpectedError::Empty))
+        );
+        assert_eq!(
+            ExpectedError::parse_inline_tokens(&["(42P01)", "does", "not", "exist"]).unwrap(),
+            ExpectedError::SqlState(
+                "42P01".to_owned(),
+                Box::new(ExpectedError::Inline(Regex::new("does not exist").unwrap()))
+            )
+        );
 
         for non_sqlstate in ["(42p01)", "(42P0)", "(42P011)", "(12_45)", "(12-45)"] {
             assert!(matches!(
@@ -2384,6 +2481,105 @@ second line
                 ExpectedError::Inline(_)
             ));
         }
+        assert!(matches!(
+            ExpectedError::parse_inline_tokens(&["does", "(42P01)"]).unwrap(),
+            ExpectedError::Inline(_)
+        ));
+    }
+
+    #[test]
+    fn test_expected_error_sqlstate_and_message() {
+        let script = "\
+statement error (42P01)
+SELECT * FROM t
+----
+db error: ERROR: relation \"t\" does not exist
+
+
+query error (42703) column .* does not exist
+SELECT x FROM u
+
+statement error (40001) retry 3 backoff 1s
+UPDATE v SET a = 1
+----
+db error: ERROR: could not serialize access
+
+
+statement error (22012)
+SELECT 1 / 0
+";
+        let records = parse::<DefaultColumnType>(script).unwrap();
+        let errors = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Statement {
+                    expected: StatementExpect::Error(e),
+                    ..
+                }
+                | Record::Query {
+                    expected: QueryExpect::Error(e),
+                    ..
+                } => Some(e.clone()),
+                _ => None,
+            })
+            .collect_vec();
+        assert_eq!(
+            errors,
+            vec![
+                ExpectedError::SqlState(
+                    "42P01".to_owned(),
+                    Box::new(ExpectedError::Multiline(
+                        "db error: ERROR: relation \"t\" does not exist".to_owned()
+                    ))
+                ),
+                ExpectedError::SqlState(
+                    "42703".to_owned(),
+                    Box::new(ExpectedError::Inline(
+                        Regex::new("column .* does not exist").unwrap()
+                    ))
+                ),
+                ExpectedError::SqlState(
+                    "40001".to_owned(),
+                    Box::new(ExpectedError::Multiline(
+                        "db error: ERROR: could not serialize access".to_owned()
+                    ))
+                ),
+                ExpectedError::SqlState("22012".to_owned(), Box::new(ExpectedError::Empty)),
+            ]
+        );
+        let unparsed = records.iter().map(|r| r.to_string()).join("\n");
+        assert_eq!(parse::<DefaultColumnType>(&unparsed).unwrap(), records);
+
+        let error = &errors[0];
+        let message = "db error: ERROR: relation \"t\" does not exist";
+        assert!(error.is_match(message, Some("42P01"), true));
+        assert!(!error.is_match(message, Some("42703"), true));
+        assert!(!error.is_match(message, None, true));
+        assert!(error.is_match(message, None, false));
+        assert!(!error.is_match("db error: ERROR: other", Some("42P01"), true));
+        assert!(!error.is_match("db error: ERROR: other", None, false));
+    }
+
+    #[test]
+    fn test_expected_error_with_actual_sqlstate() {
+        let inline = ExpectedError::Inline(Regex::new("does not exist").unwrap());
+        assert_eq!(inline.with_actual_sqlstate(None), None);
+        assert_eq!(
+            inline.with_actual_sqlstate(Some("42P01")),
+            Some(ExpectedError::SqlState(
+                "42P01".to_owned(),
+                Box::new(inline.clone())
+            ))
+        );
+        let with_sqlstate = ExpectedError::SqlState("42P01".to_owned(), Box::new(inline.clone()));
+        assert_eq!(with_sqlstate.with_actual_sqlstate(Some("42P01")), None);
+        assert_eq!(
+            with_sqlstate.with_actual_sqlstate(Some("42703")),
+            Some(ExpectedError::SqlState(
+                "42703".to_owned(),
+                Box::new(inline)
+            ))
+        );
     }
 
     /// Verifies Display impl is consistent with parsing by ensuring
@@ -2881,7 +3077,10 @@ SELECT 3
             expected,
             vec![
                 StatementExpect::Maybe(ExpectedError::Multiline("<REGEX>:.*conflict.*".to_owned())),
-                StatementExpect::Maybe(ExpectedError::SqlState("40001".to_owned())),
+                StatementExpect::Maybe(ExpectedError::SqlState(
+                    "40001".to_owned(),
+                    Box::new(ExpectedError::Empty)
+                )),
                 StatementExpect::Maybe(ExpectedError::Inline(Regex::new("conflict").unwrap())),
             ]
         );
