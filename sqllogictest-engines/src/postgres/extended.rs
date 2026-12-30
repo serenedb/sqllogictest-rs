@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::process::Command;
@@ -36,25 +35,41 @@ impl<'a> FromSql<'a> for Raw<'a> {
 }
 
 #[derive(Default)]
-struct Zone {
-    texts: HashMap<i64, String>,
-    missing: RefCell<Vec<i64>>,
+struct ResultTexts {
+    timestamps: HashMap<i64, String>,
+    missing_timestamps: Vec<i64>,
+    values: HashMap<Type, HashMap<Vec<u8>, Option<String>>>,
+    pending: bool,
 }
 
-impl Zone {
-    fn timestamptz(&self, micros: i64) -> String {
-        if let Some(text) = self.texts.get(&micros) {
+impl ResultTexts {
+    fn timestamptz(&mut self, micros: i64) -> String {
+        if let Some(text) = self.timestamps.get(&micros) {
             return text.clone();
         }
         let utc = format_timestamp(micros, "+00");
         if !matches!(micros, i64::MAX | i64::MIN) && !utc.ends_with(" BC") {
-            self.missing.borrow_mut().push(micros);
+            self.missing_timestamps.push(micros);
+            self.pending = true;
         }
         utc
     }
 
-    fn missing(&self) -> usize {
-        self.missing.borrow().len()
+    fn server_value(&mut self, ty: &Type, raw: &[u8]) -> Option<String> {
+        let size = if *ty == Type::INTERVAL { 16 } else { 4 };
+        if raw.len() != size {
+            return None;
+        }
+        let values = self.values.entry(ty.clone()).or_default();
+        match values.get(raw) {
+            Some(Some(text)) => return Some(text.clone()),
+            Some(None) => {}
+            None => {
+                values.insert(raw.to_vec(), None);
+            }
+        }
+        self.pending = true;
+        Some(String::new())
     }
 }
 
@@ -62,7 +77,7 @@ impl Zone {
 // it: one decoder for top-level values, array elements, range bounds and record fields, so a
 // type prints the same wherever it appears. None when the bytes are no value of the type, or
 // the type's text is unknown here.
-fn render(ty: &Type, raw: &[u8], zone: &Zone) -> Option<String> {
+fn render(ty: &Type, raw: &[u8], texts: &mut ResultTexts) -> Option<String> {
     let text = match *ty {
         Type::BOOL => match raw {
             [0] => "f".into(),
@@ -103,8 +118,19 @@ fn render(ty: &Type, raw: &[u8], zone: &Zone) -> Option<String> {
         Type::TIME => format_time(read_micros(raw)?),
         Type::TIMETZ => render_timetz(raw)?,
         Type::TIMESTAMP => format_timestamp(read_micros(raw)?, ""),
-        Type::TIMESTAMPTZ => zone.timestamptz(read_micros(raw)?),
-        Type::INTERVAL => Interval::from_sql(ty, raw).ok()?.to_postgres(),
+        Type::TIMESTAMPTZ => texts.timestamptz(read_micros(raw)?),
+        Type::INTERVAL
+        | Type::REGTYPE
+        | Type::REGPROC
+        | Type::REGPROCEDURE
+        | Type::REGOPER
+        | Type::REGOPERATOR
+        | Type::REGCLASS
+        | Type::REGNAMESPACE
+        | Type::REGROLE
+        | Type::REGCONFIG
+        | Type::REGDICTIONARY
+        | Type::REGCOLLATION => texts.server_value(ty, raw)?,
         Type::UUID => {
             match <&[u8; 16]>::try_from(raw) {
                 Ok(bytes) => bytes.iter().enumerate().fold(
@@ -147,7 +173,7 @@ fn render(ty: &Type, raw: &[u8], zone: &Zone) -> Option<String> {
             parse_array(raw)?
                 .elements
                 .into_iter()
-                .map(|bytes| render(&element, bytes?, zone))
+                .map(|bytes| render(&element, bytes?, texts))
                 .collect::<Option<Vec<_>>>()?
                 .join(" ")
         }
@@ -160,19 +186,19 @@ fn render(ty: &Type, raw: &[u8], zone: &Zone) -> Option<String> {
         | Type::PATH
         | Type::POLYGON
         | Type::CIRCLE => render_geometric(ty, raw)?,
-        Type::RECORD => render_record_or_text(raw, zone)?,
+        Type::RECORD => render_record_or_text(raw, texts)?,
         // tokio-postgres classifies RECORD_ARRAY as Kind::Pseudo, not Kind::Array(Record).
-        Type::RECORD_ARRAY => match render_array(&Type::RECORD, raw, zone) {
+        Type::RECORD_ARRAY => match render_array(&Type::RECORD, raw, texts) {
             Some(text) => text,
             None => std::str::from_utf8(raw).ok()?.into(),
         },
         _ => match ty.kind() {
             // An enum label travels as its UTF-8 text in both formats.
             Kind::Enum(_) => std::str::from_utf8(raw).ok()?.into(),
-            Kind::Composite(_) => render_record_or_text(raw, zone)?,
-            Kind::Array(element) => render_array(element, raw, zone)?,
-            Kind::Range(element) => render_range(element, raw, zone)?,
-            Kind::Multirange(element) => render_multirange(element, raw, zone)?,
+            Kind::Composite(_) => render_record_or_text(raw, texts)?,
+            Kind::Array(element) => render_array(element, raw, texts)?,
+            Kind::Range(element) => render_range(element, raw, texts)?,
+            Kind::Multirange(element) => render_multirange(element, raw, texts)?,
             // The binary format carries the WKB bytes; the text format spells the same bytes as
             // upper-case hex, so render them identically.
             _ if ty.name() == "geometry" => hex(raw, true),
@@ -345,7 +371,7 @@ const RANGE_UB_INC: u8 = 0x04;
 const RANGE_LB_INF: u8 = 0x08;
 const RANGE_UB_INF: u8 = 0x10;
 
-fn render_range(element: &Type, raw: &[u8], zone: &Zone) -> Option<String> {
+fn render_range(element: &Type, raw: &[u8], texts: &mut ResultTexts) -> Option<String> {
     let (&flags, mut rest) = raw.split_first()?;
     if flags & RANGE_EMPTY != 0 {
         return (rest.is_empty()).then(|| "empty".into());
@@ -358,7 +384,7 @@ fn render_range(element: &Type, raw: &[u8], zone: &Zone) -> Option<String> {
         let len = usize::try_from(read_be_i32(rest, &mut pos)?).ok()?;
         let bytes = rest.get(pos..pos + len)?;
         rest = &rest[pos + len..];
-        Some(escape_range_bound(&render(element, bytes, zone)?))
+        Some(escape_range_bound(&render(element, bytes, texts)?))
     };
     let lower = bound(RANGE_LB_INF)?;
     let upper = bound(RANGE_UB_INF)?;
@@ -371,7 +397,7 @@ fn render_range(element: &Type, raw: &[u8], zone: &Zone) -> Option<String> {
 // Multirange values (see PG `multirange_send`): an int32 range count, then
 // each range as an int32 length followed by its `range_send` bytes. Rendered
 // like PG's `multirange_out`.
-fn render_multirange(element: &Type, raw: &[u8], zone: &Zone) -> Option<String> {
+fn render_multirange(element: &Type, raw: &[u8], texts: &mut ResultTexts) -> Option<String> {
     let mut pos = 0;
     let count = read_be_i32(raw, &mut pos)?;
     let mut out = String::from('{');
@@ -380,7 +406,7 @@ fn render_multirange(element: &Type, raw: &[u8], zone: &Zone) -> Option<String> 
             out.push(',');
         }
         let len = usize::try_from(read_be_i32(raw, &mut pos)?).ok()?;
-        out.push_str(&render_range(element, raw.get(pos..pos + len)?, zone)?);
+        out.push_str(&render_range(element, raw.get(pos..pos + len)?, texts)?);
         pos += len;
     }
     out.push('}');
@@ -473,7 +499,7 @@ fn render_geometric(ty: &Type, raw: &[u8]) -> Option<String> {
 // per field { int32 type_oid, int32 length (-1 = NULL), `length` bytes }.
 // Rendered like PG's `record_out`: a field is quoted if empty, or holding `,`,
 // `(`, `)`, `"`, `\` or whitespace; inside quotes `"` and `\` are doubled.
-fn render_record(raw: &[u8], zone: &Zone) -> Option<String> {
+fn render_record(raw: &[u8], texts: &mut ResultTexts) -> Option<String> {
     let mut pos = 0;
     let count = usize::try_from(read_be_i32(raw, &mut pos)?).ok()?;
     let mut out = String::from('(');
@@ -489,10 +515,10 @@ fn render_record(raw: &[u8], zone: &Zone) -> Option<String> {
         let bytes = raw.get(pos..pos + usize::try_from(len).ok()?)?;
         pos += bytes.len();
         let field = match Type::from_oid(oid) {
-            Some(ty) => render(&ty, bytes, zone)?,
+            Some(ty) => render(&ty, bytes, texts)?,
             // A type tokio-postgres doesn't know by its OID: a user-defined
             // composite or enum.
-            None => render_record_or_text(bytes, zone)?,
+            None => render_record_or_text(bytes, texts)?,
         };
         push_record_field(&mut out, &field);
     }
@@ -503,8 +529,8 @@ fn render_record(raw: &[u8], zone: &Zone) -> Option<String> {
 // The server may send a composite as text even when the client asked for the
 // binary format, and an enum label inside a record reads as text, so the
 // bytes that aren't a binary record are their text.
-fn render_record_or_text(raw: &[u8], zone: &Zone) -> Option<String> {
-    match render_record(raw, zone) {
+fn render_record_or_text(raw: &[u8], texts: &mut ResultTexts) -> Option<String> {
+    match render_record(raw, texts) {
         Some(text) => Some(text),
         None => Some(std::str::from_utf8(raw).ok()?.into()),
     }
@@ -547,13 +573,13 @@ fn parse_array(raw: &[u8]) -> Option<ArrayValue<'_>> {
     (pos == raw.len()).then_some(ArrayValue { dims, elements })
 }
 
-fn render_array(element: &Type, raw: &[u8], zone: &Zone) -> Option<String> {
+fn render_array(element: &Type, raw: &[u8], texts: &mut ResultTexts) -> Option<String> {
     let array = parse_array(raw)?;
-    let texts = array
+    let elements = array
         .elements
         .iter()
         .map(|bytes| match bytes {
-            Some(bytes) => render(element, bytes, zone).map(Some),
+            Some(bytes) => render(element, bytes, texts).map(Some),
             None => Some(None),
         })
         .collect::<Option<Vec<_>>>()?;
@@ -566,7 +592,7 @@ fn render_array(element: &Type, raw: &[u8], zone: &Zone) -> Option<String> {
         ','
     };
     let mut out = String::new();
-    format_array(&mut out, &array.dims, &mut texts.iter(), delim);
+    format_array(&mut out, &array.dims, &mut elements.iter(), delim);
     Some(out)
 }
 
@@ -620,16 +646,7 @@ impl Postgres<Extended> {
     // Intervals and reg* values print as the server prints them: pg_interval's
     // to_postgres() is not PG's interval text, and only the server knows the
     // names behind reg* OIDs.
-    async fn server_text(
-        &mut self,
-        ty: &Type,
-        raw: &[u8],
-        texts: &mut HashMap<(Type, Vec<u8>), String>,
-    ) -> Result<String> {
-        let key = (ty.clone(), raw.to_vec());
-        if let Some(text) = texts.get(&key) {
-            return Ok(text.clone());
-        }
+    async fn server_text(&mut self, ty: &Type, raw: &[u8]) -> Result<String> {
         let row = if *ty == Type::INTERVAL {
             let interval = Interval::from_sql(ty, raw).map_err(|_| decode_error(ty))?;
             self.client()?
@@ -640,9 +657,7 @@ impl Postgres<Extended> {
             let sql = format!("select ($1::oid)::{}::varchar", ty.name());
             self.client()?.query_one(&sql, &[&oid]).await?
         };
-        let text: String = row.get(0);
-        texts.insert(key, text.clone());
-        Ok(text)
+        Ok(row.get(0))
     }
 
     async fn timestamptz_texts(&mut self, mut micros: Vec<i64>) -> Result<HashMap<i64, String>> {
@@ -699,13 +714,12 @@ impl sqllogictest::AsyncDB for Postgres<Extended> {
             .map(|c| column_type(c.type_()))
             .collect();
 
-        let zone = Zone::default();
-        let mut zoned = vec![];
-        let mut texts = HashMap::new();
+        let mut texts = ResultTexts::default();
+        let mut pending = vec![];
         while let Some(row) = rows.next().await {
             let row = row?;
             let mut row_vec = vec![];
-            let mut zoned_columns = vec![];
+            let mut pending_columns = vec![];
 
             for (idx, column) in row.columns().iter().enumerate() {
                 let ty = column.type_();
@@ -714,63 +728,34 @@ impl sqllogictest::AsyncDB for Postgres<Extended> {
                     row_vec.push("NULL".to_string());
                     continue;
                 };
-                let text = match *ty {
-                    Type::INTERVAL_ARRAY => {
-                        let array = parse_array(raw).ok_or_else(|| decode_error(ty))?;
-                        let mut elements = Vec::with_capacity(array.elements.len());
-                        for bytes in array.elements {
-                            elements.push(match bytes {
-                                Some(bytes) => Some(
-                                    self.server_text(&Type::INTERVAL, bytes, &mut texts).await?,
-                                ),
-                                None => None,
-                            });
-                        }
-                        let mut out = String::new();
-                        format_array(&mut out, &array.dims, &mut elements.iter(), ',');
-                        out
-                    }
-                    Type::INTERVAL
-                    | Type::REGTYPE
-                    | Type::REGPROC
-                    | Type::REGPROCEDURE
-                    | Type::REGOPER
-                    | Type::REGOPERATOR
-                    | Type::REGCLASS
-                    | Type::REGNAMESPACE
-                    | Type::REGROLE
-                    | Type::REGCONFIG
-                    | Type::REGDICTIONARY
-                    | Type::REGCOLLATION => self.server_text(ty, raw, &mut texts).await?,
-                    _ => {
-                        let missing = zone.missing();
-                        let text = render(ty, raw, &zone).ok_or_else(|| decode_error(ty))?;
-                        if zone.missing() > missing {
-                            zoned_columns.push(idx);
-                        }
-                        text
-                    }
-                };
+                let text = render(ty, raw, &mut texts).ok_or_else(|| decode_error(ty))?;
+                if std::mem::take(&mut texts.pending) {
+                    pending_columns.push(idx);
+                }
                 row_vec.push(placeholder_if_empty(text));
             }
-            if !zoned_columns.is_empty() {
-                zoned.push((output.len(), zoned_columns, row));
+            if !pending_columns.is_empty() {
+                pending.push((output.len(), pending_columns, row));
             }
             output.push(row_vec);
         }
 
-        if zone.missing() > 0 {
-            let zone = Zone {
-                texts: self.timestamptz_texts(zone.missing.take()).await?,
-                ..Zone::default()
-            };
-            for (out_idx, columns, row) in zoned {
+        if !pending.is_empty() {
+            for (ty, values) in &mut texts.values {
+                for (bytes, text) in values {
+                    *text = Some(self.server_text(ty, bytes).await?);
+                }
+            }
+            texts.timestamps = self
+                .timestamptz_texts(std::mem::take(&mut texts.missing_timestamps))
+                .await?;
+            for (out_idx, columns, row) in pending {
                 for idx in columns {
                     let ty = row.columns()[idx].type_();
                     let Some(Raw(raw)) = row.get::<_, Option<Raw>>(idx) else {
                         continue;
                     };
-                    let text = render(ty, raw, &zone).ok_or_else(|| decode_error(ty))?;
+                    let text = render(ty, raw, &mut texts).ok_or_else(|| decode_error(ty))?;
                     output[out_idx][idx] = placeholder_if_empty(text);
                 }
             }
@@ -830,11 +815,52 @@ impl sqllogictest::AsyncDB for Postgres<Extended> {
 }
 
 #[cfg(test)]
+mod server_text_tests {
+    use super::*;
+
+    #[test]
+    fn interval_text_is_shared_by_records_and_scalars() {
+        let mut texts = ResultTexts::default();
+        let mut interval = [0; 16];
+        interval[15] = 1;
+        let mut record = 1_i32.to_be_bytes().to_vec();
+        record.extend(Type::INTERVAL.oid().to_be_bytes());
+        record.extend(16_i32.to_be_bytes());
+        record.extend(interval);
+
+        render(&Type::RECORD, &record, &mut texts).unwrap();
+        assert!(std::mem::take(&mut texts.pending));
+        render(&Type::INTERVAL, &interval, &mut texts).unwrap();
+        assert!(std::mem::take(&mut texts.pending));
+        let values = texts.values.get_mut(&Type::INTERVAL).unwrap();
+        assert_eq!(values.len(), 1);
+        *values.get_mut(interval.as_slice()).unwrap() = Some("1 mon".into());
+        assert_eq!(
+            render(&Type::RECORD, &record, &mut texts).unwrap(),
+            r#"("1 mon")"#
+        );
+        assert_eq!(
+            render(&Type::INTERVAL, &interval, &mut texts).unwrap(),
+            "1 mon"
+        );
+        assert!(!texts.pending);
+    }
+
+    #[test]
+    fn invalid_lengths_are_rejected_before_server_lookups() {
+        let mut texts = ResultTexts::default();
+        assert!(render(&Type::INTERVAL, &[0; 15], &mut texts).is_none());
+        assert!(render(&Type::REGCLASS, &[0; 5], &mut texts).is_none());
+        assert!(texts.values.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod inet_tests {
     use super::*;
 
     fn decode(raw: &[u8]) -> String {
-        render(&Type::INET, raw, &Zone::default()).unwrap()
+        render(&Type::INET, raw, &mut ResultTexts::default()).unwrap()
     }
 
     #[test]
@@ -876,8 +902,13 @@ mod inet_tests {
 
     #[test]
     fn rejects_truncated() {
-        assert!(render(&Type::INET, &[2, 24, 0], &Zone::default()).is_none());
-        assert!(render(&Type::INET, &[2, 24, 0, 4, 192, 168], &Zone::default()).is_none());
+        assert!(render(&Type::INET, &[2, 24, 0], &mut ResultTexts::default()).is_none());
+        assert!(render(
+            &Type::INET,
+            &[2, 24, 0, 4, 192, 168],
+            &mut ResultTexts::default()
+        )
+        .is_none());
     }
 }
 
@@ -897,7 +928,7 @@ mod geometric_tests {
     }
 
     fn decode(ty: &Type, raw: &[u8]) -> String {
-        render(ty, raw, &Zone::default()).unwrap()
+        render(ty, raw, &mut ResultTexts::default()).unwrap()
     }
 
     #[test]
@@ -937,11 +968,11 @@ mod geometric_tests {
 
     #[test]
     fn rejects_malformed() {
-        assert!(render(&Type::POINT, &bytes(&[1.0]), &Zone::default()).is_none());
+        assert!(render(&Type::POINT, &bytes(&[1.0]), &mut ResultTexts::default()).is_none());
         assert!(render(
             &Type::POLYGON,
             &counted(&[], &[1.0, 2.0])[..10],
-            &Zone::default()
+            &mut ResultTexts::default()
         )
         .is_none());
     }
