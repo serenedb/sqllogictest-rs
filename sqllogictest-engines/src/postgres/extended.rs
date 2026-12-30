@@ -201,7 +201,7 @@ fn render(ty: &Type, raw: &[u8], texts: &mut ResultTexts) -> Option<String> {
             Kind::Multirange(element) => render_multirange(element, raw, texts)?,
             // The binary format carries the WKB bytes; the text format spells the same bytes as
             // upper-case hex, so render them identically.
-            _ if ty.name() == "geometry" => hex(raw, true),
+            _ if matches!(ty.name(), "geometry" | "geography") => hex(raw, true),
             _ => return None,
         },
     };
@@ -583,10 +583,10 @@ fn render_array(element: &Type, raw: &[u8], texts: &mut ResultTexts) -> Option<S
             None => Some(None),
         })
         .collect::<Option<Vec<_>>>()?;
-    // The type's delimiter: a semicolon for box, a colon for PostGIS's geometry.
+    // The type's delimiter: a semicolon for box, a colon for PostGIS's geometry and geography.
     let delim = if *element == Type::BOX {
         ';'
-    } else if element.name() == "geometry" {
+    } else if matches!(element.name(), "geometry" | "geography") {
         ':'
     } else {
         ','
