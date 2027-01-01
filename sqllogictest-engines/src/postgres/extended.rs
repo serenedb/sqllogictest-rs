@@ -39,6 +39,7 @@ struct ResultTexts {
     timestamps: HashMap<i64, String>,
     missing_timestamps: Vec<i64>,
     values: HashMap<Type, HashMap<Vec<u8>, Option<String>>>,
+    types: HashMap<u32, Option<Type>>,
     pending: bool,
 }
 
@@ -70,6 +71,14 @@ impl ResultTexts {
         }
         self.pending = true;
         Some(String::new())
+    }
+
+    // A field of a record names its type by OID only, and only the server knows the types that
+    // tokio-postgres has no names for.
+    fn type_of(&mut self, oid: u32) -> Option<Type> {
+        let known = Type::from_oid(oid).or_else(|| self.types.entry(oid).or_default().clone());
+        self.pending |= known.is_none();
+        known
     }
 }
 
@@ -201,7 +210,7 @@ fn render(ty: &Type, raw: &[u8], texts: &mut ResultTexts) -> Option<String> {
             Kind::Multirange(element) => render_multirange(element, raw, texts)?,
             // The binary format carries the WKB bytes; the text format spells the same bytes as
             // upper-case hex, so render them identically.
-            _ if ty.name() == "geometry" => hex(raw, true),
+            _ if matches!(ty.name(), "geometry" | "geography") => hex(raw, true),
             _ => return None,
         },
     };
@@ -502,28 +511,35 @@ fn render_geometric(ty: &Type, raw: &[u8]) -> Option<String> {
 fn render_record(raw: &[u8], texts: &mut ResultTexts) -> Option<String> {
     let mut pos = 0;
     let count = usize::try_from(read_be_i32(raw, &mut pos)?).ok()?;
-    let mut out = String::from('(');
-    for i in 0..count {
-        if i > 0 {
-            out.push(',');
-        }
+    let mut fields = vec![];
+    for _ in 0..count {
         let oid = read_be_i32(raw, &mut pos)? as u32;
         let len = read_be_i32(raw, &mut pos)?;
         if len == -1 {
+            fields.push(None);
             continue;
         }
         let bytes = raw.get(pos..pos + usize::try_from(len).ok()?)?;
         pos += bytes.len();
-        let field = match Type::from_oid(oid) {
-            Some(ty) => render(&ty, bytes, texts)?,
-            // A type tokio-postgres doesn't know by its OID: a user-defined
-            // composite or enum.
-            None => render_record_or_text(bytes, texts)?,
+        fields.push(Some((oid, bytes)));
+    }
+    if pos != raw.len() {
+        return None;
+    }
+    let mut out = String::from('(');
+    for (i, field) in fields.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let Some((oid, bytes)) = field else {
+            continue;
         };
-        push_record_field(&mut out, &field);
+        if let Some(ty) = texts.type_of(oid) {
+            push_record_field(&mut out, &render(&ty, bytes, texts)?);
+        }
     }
     out.push(')');
-    (pos == raw.len()).then_some(out)
+    Some(out)
 }
 
 // The server may send a composite as text even when the client asked for the
@@ -583,10 +599,10 @@ fn render_array(element: &Type, raw: &[u8], texts: &mut ResultTexts) -> Option<S
             None => Some(None),
         })
         .collect::<Option<Vec<_>>>()?;
-    // The type's delimiter: a semicolon for box, a colon for PostGIS's geometry.
+    // The type's delimiter: a semicolon for box, a colon for PostGIS's geometry and geography.
     let delim = if *element == Type::BOX {
         ';'
-    } else if element.name() == "geometry" {
+    } else if matches!(element.name(), "geometry" | "geography") {
         ':'
     } else {
         ','
@@ -658,6 +674,19 @@ impl Postgres<Extended> {
             self.client()?.query_one(&sql, &[&oid]).await?
         };
         Ok(row.get(0))
+    }
+
+    async fn server_type(&mut self, oid: u32) -> Result<Type> {
+        let name: String = self
+            .client()?
+            .query_one("select ($1::oid)::regtype::varchar", &[&oid])
+            .await?
+            .get(0);
+        let stmt = self
+            .client()?
+            .prepare(&format!("select NULL::{name}"))
+            .await?;
+        Ok(stmt.columns()[0].type_().clone())
     }
 
     async fn timestamptz_texts(&mut self, mut micros: Vec<i64>) -> Result<HashMap<i64, String>> {
@@ -740,23 +769,34 @@ impl sqllogictest::AsyncDB for Postgres<Extended> {
             output.push(row_vec);
         }
 
-        if !pending.is_empty() {
+        while !pending.is_empty() {
             for (ty, values) in &mut texts.values {
-                for (bytes, text) in values {
+                for (bytes, text) in values.iter_mut().filter(|(_, text)| text.is_none()) {
                     *text = Some(self.server_text(ty, bytes).await?);
                 }
             }
-            texts.timestamps = self
+            for (oid, ty) in texts.types.iter_mut().filter(|(_, ty)| ty.is_none()) {
+                *ty = Some(self.server_type(*oid).await?);
+            }
+            let timestamps = self
                 .timestamptz_texts(std::mem::take(&mut texts.missing_timestamps))
                 .await?;
-            for (out_idx, columns, row) in pending {
+            texts.timestamps.extend(timestamps);
+            for (out_idx, columns, row) in std::mem::take(&mut pending) {
+                let mut pending_columns = vec![];
                 for idx in columns {
                     let ty = row.columns()[idx].type_();
                     let Some(Raw(raw)) = row.get::<_, Option<Raw>>(idx) else {
                         continue;
                     };
                     let text = render(ty, raw, &mut texts).ok_or_else(|| decode_error(ty))?;
+                    if std::mem::take(&mut texts.pending) {
+                        pending_columns.push(idx);
+                    }
                     output[out_idx][idx] = placeholder_if_empty(text);
+                }
+                if !pending_columns.is_empty() {
+                    pending.push((out_idx, pending_columns, row));
                 }
             }
         }
@@ -842,6 +882,33 @@ mod server_text_tests {
         assert_eq!(
             render(&Type::INTERVAL, &interval, &mut texts).unwrap(),
             "1 mon"
+        );
+        assert!(!texts.pending);
+    }
+
+    #[test]
+    fn a_record_waits_for_types_only_the_server_knows() {
+        const GEOMETRY: u32 = 90_000;
+        let mut texts = ResultTexts::default();
+        let mut record = 2_i32.to_be_bytes().to_vec();
+        for (oid, bytes) in [(Type::INT4.oid(), [0, 0, 0, 7]), (GEOMETRY, *b"wkb!")] {
+            record.extend(oid.to_be_bytes());
+            record.extend(4_i32.to_be_bytes());
+            record.extend(bytes);
+        }
+
+        render(&Type::RECORD, &record, &mut texts).unwrap();
+        assert!(std::mem::take(&mut texts.pending));
+        assert_eq!(texts.types.len(), 1);
+        *texts.types.get_mut(&GEOMETRY).unwrap() = Some(Type::new(
+            "geometry".into(),
+            GEOMETRY,
+            Kind::Simple,
+            "public".into(),
+        ));
+        assert_eq!(
+            render(&Type::RECORD, &record, &mut texts).unwrap(),
+            "(7,776B6221)"
         );
         assert!(!texts.pending);
     }
